@@ -22,6 +22,10 @@
 #include "common/context.h"
 #include "common/platform.h"
 
+#if defined(__SSE2__) && !defined(BROTLI_BUILD_PORTABLE)
+#include <emmintrin.h>
+#endif
+
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
 #endif
@@ -445,10 +449,23 @@ void BrotliBuildMetaBlock(MemoryManager* m, const uint8_t* ringbuffer,
   BROTLI_FREE(m, distance_histograms);
 }
 
+static BROTLI_INLINE double CombineAndBitsEntropy(
+    const uint32_t* BROTLI_RESTRICT a,
+    const uint32_t* BROTLI_RESTRICT b,
+    uint32_t* BROTLI_RESTRICT out,
+    size_t length) {
+  size_t k;
+  for (k = 0; k < length; ++k) {
+    out[k] = a[k] + b[k];
+  }
+  return BrotliBitsEntropy(out, length);
+}
+
 #define FN(X) X ## Literal
 #include "metablock_inc.h"  /* NOLINT(build/include) */
 #undef FN
 
+#define METABLOCK_NEED_ADD_SYMBOL 1
 #define FN(X) X ## Command
 #include "metablock_inc.h"  /* NOLINT(build/include) */
 #undef FN
@@ -456,6 +473,7 @@ void BrotliBuildMetaBlock(MemoryManager* m, const uint8_t* ringbuffer,
 #define FN(X) X ## Distance
 #include "metablock_inc.h"  /* NOLINT(build/include) */
 #undef FN
+#undef METABLOCK_NEED_ADD_SYMBOL
 
 /* Greedy block splitter for one block category (literal, command or distance).
    Gathers histograms for all context buckets. */
@@ -490,6 +508,8 @@ typedef struct ContextBlockSplitter {
   double last_entropy_[2 * BROTLI_MAX_STATIC_CONTEXTS];
   /* The number of times we merged the current block with the last one. */
   size_t merge_last_count_;
+  /* Scratch histogram for combined entropy evaluation (fits in union). */
+  HistogramLiteral tmp_histo_;
 } ContextBlockSplitter;
 
 static void InitContextBlockSplitter(
@@ -556,7 +576,7 @@ static void ContextBlockSplitterFinishBlock(
     split->types[0] = 0;
 
     for (i = 0; i < num_contexts; ++i) {
-      last_entropy[i] =
+      last_entropy[i] = (histograms[i].total_count_ == 0) ? 0.0 :
           BrotliBitsEntropy(histograms[i].data_, self->alphabet_size_);
       last_entropy[num_contexts + i] = last_entropy[i];
     }
@@ -574,26 +594,39 @@ static void ContextBlockSplitterFinishBlock(
        Decide over the split based on the total reduction of entropy across
        all contexts. */
     double entropy[BROTLI_MAX_STATIC_CONTEXTS];
-    HistogramLiteral* combined_histo =
-        BROTLI_ALLOC(m, HistogramLiteral, 2 * num_contexts);
     double combined_entropy[2 * BROTLI_MAX_STATIC_CONTEXTS];
     double diff[2] = { 0.0 };
+    uint32_t* const tmp_data = self->tmp_histo_.data_;
+    const size_t last_ix0_base = self->last_histogram_ix_[0];
+    const size_t last_ix1_base = self->last_histogram_ix_[1];
     size_t i;
-    if (BROTLI_IS_OOM(m) || BROTLI_IS_NULL(combined_histo)) return;
+    (void)m;
     for (i = 0; i < num_contexts; ++i) {
-      size_t curr_histo_ix = self->curr_histogram_ix_ + i;
-      size_t j;
-      entropy[i] = BrotliBitsEntropy(histograms[curr_histo_ix].data_,
-                                     self->alphabet_size_);
-      for (j = 0; j < 2; ++j) {
-        size_t jx = j * num_contexts + i;
-        size_t last_histogram_ix = self->last_histogram_ix_[j] + i;
-        combined_histo[jx] = histograms[curr_histo_ix];
-        HistogramAddHistogramLiteral(&combined_histo[jx],
-            &histograms[last_histogram_ix]);
-        combined_entropy[jx] = BrotliBitsEntropy(
-            &combined_histo[jx].data_[0], self->alphabet_size_);
-        diff[j] += combined_entropy[jx] - entropy[i] - last_entropy[jx];
+      const size_t curr_histo_ix = self->curr_histogram_ix_ + i;
+      const HistogramLiteral* curr_h = &histograms[curr_histo_ix];
+      const size_t jx1 = num_contexts + i;
+      if (curr_h->total_count_ == 0) {
+        entropy[i] = 0.0;
+        combined_entropy[i] = last_entropy[i];
+        combined_entropy[jx1] = last_entropy[jx1];
+      } else {
+        const HistogramLiteral* last_h0 = &histograms[last_ix0_base + i];
+        const double ent = BrotliBitsEntropy(curr_h->data_,
+                                             self->alphabet_size_);
+        entropy[i] = ent;
+        combined_entropy[i] = (last_h0->total_count_ == 0) ? ent :
+            CombineAndBitsEntropy(curr_h->data_, last_h0->data_,
+                                  tmp_data, self->alphabet_size_);
+        diff[0] += combined_entropy[i] - ent - last_entropy[i];
+        if (last_ix1_base == last_ix0_base) {
+          combined_entropy[jx1] = combined_entropy[i];
+        } else {
+          const HistogramLiteral* last_h1 = &histograms[last_ix1_base + i];
+          combined_entropy[jx1] = (last_h1->total_count_ == 0) ? ent :
+              CombineAndBitsEntropy(curr_h->data_, last_h1->data_,
+                                    tmp_data, self->alphabet_size_);
+        }
+        diff[1] += combined_entropy[jx1] - ent - last_entropy[jx1];
       }
     }
 
@@ -625,11 +658,14 @@ static void ContextBlockSplitterFinishBlock(
       split->types[self->num_blocks_] = split->types[self->num_blocks_ - 2];
       BROTLI_SWAP(size_t, self->last_histogram_ix_, 0, 1);
       for (i = 0; i < num_contexts; ++i) {
-        histograms[self->last_histogram_ix_[0] + i] =
-            combined_histo[num_contexts + i];
+        HistogramLiteral* curr_h = &histograms[self->curr_histogram_ix_ + i];
+        if (curr_h->total_count_ != 0) {
+          HistogramAddHistogramLiteral(
+              &histograms[self->last_histogram_ix_[0] + i], curr_h);
+          HistogramClearLiteral(curr_h);
+        }
         last_entropy[num_contexts + i] = last_entropy[i];
         last_entropy[i] = combined_entropy[num_contexts + i];
-        HistogramClearLiteral(&histograms[self->curr_histogram_ix_ + i]);
       }
       ++self->num_blocks_;
       self->block_size_ = 0;
@@ -639,37 +675,26 @@ static void ContextBlockSplitterFinishBlock(
       /* Combine this block with last block. */
       split->lengths[self->num_blocks_ - 1] += (uint32_t)self->block_size_;
       for (i = 0; i < num_contexts; ++i) {
-        histograms[self->last_histogram_ix_[0] + i] = combined_histo[i];
+        HistogramLiteral* curr_h = &histograms[self->curr_histogram_ix_ + i];
+        if (curr_h->total_count_ != 0) {
+          HistogramAddHistogramLiteral(
+              &histograms[self->last_histogram_ix_[0] + i], curr_h);
+          HistogramClearLiteral(curr_h);
+        }
         last_entropy[i] = combined_entropy[i];
         if (split->num_types == 1) {
           last_entropy[num_contexts + i] = last_entropy[i];
         }
-        HistogramClearLiteral(&histograms[self->curr_histogram_ix_ + i]);
       }
       self->block_size_ = 0;
       if (++self->merge_last_count_ > 1) {
         self->target_block_size_ += self->min_block_size_;
       }
     }
-    BROTLI_FREE(m, combined_histo);
   }
   if (is_final) {
     *self->histograms_size_ = split->num_types * num_contexts;
     split->num_blocks = self->num_blocks_;
-  }
-}
-
-/* Adds the next symbol to the current block type and context. When the
-   current block reaches the target size, decides on merging the block. */
-static void ContextBlockSplitterAddSymbol(
-    ContextBlockSplitter* self, MemoryManager* m,
-    size_t symbol, size_t context) {
-  HistogramAddLiteral(&self->histograms_[self->curr_histogram_ix_ + context],
-      symbol);
-  ++self->block_size_;
-  if (self->block_size_ == self->target_block_size_) {
-    ContextBlockSplitterFinishBlock(self, m, /* is_final = */ BROTLI_FALSE);
-    if (BROTLI_IS_OOM(m)) return;
   }
 }
 
@@ -700,7 +725,10 @@ typedef struct GreedyMetablockArena {
     BlockSplitterLiteral plain;
     ContextBlockSplitter ctx;
   } lit_blocks;
-  BlockSplitterCommand cmd_blocks;
+  union {
+    BlockSplitterCommand cmd;
+    Base64Region b64[256];
+  } cmd_or_b64;
   BlockSplitterDistance dist_blocks;
 } GreedyMetablockArena;
 
@@ -728,7 +756,7 @@ static BROTLI_INLINE void BrotliBuildMetaBlockGreedyInternal(
         &mb->literal_histograms_size);
   }
   if (BROTLI_IS_OOM(m)) return;
-  InitBlockSplitterCommand(m, &arena->cmd_blocks, BROTLI_NUM_COMMAND_SYMBOLS,
+  InitBlockSplitterCommand(m, &arena->cmd_or_b64.cmd, BROTLI_NUM_COMMAND_SYMBOLS,
       1024, 500.0, n_commands, &mb->command_split, &mb->command_histograms,
       &mb->command_histograms_size);
   if (BROTLI_IS_OOM(m)) return;
@@ -738,31 +766,118 @@ static BROTLI_INLINE void BrotliBuildMetaBlockGreedyInternal(
   if (BROTLI_IS_OOM(m)) return;
 
   for (i = 0; i < n_commands; ++i) {
-    const Command cmd = commands[i];
-    size_t j;
-    BlockSplitterAddSymbolCommand(&arena->cmd_blocks, cmd.cmd_prefix_);
-    for (j = cmd.insert_len_; j != 0; --j) {
-      uint8_t literal = ringbuffer[pos & mask];
-      if (num_contexts == 1) {
-        BlockSplitterAddSymbolLiteral(&arena->lit_blocks.plain, literal);
-      } else {
-        size_t context =
-            BROTLI_CONTEXT(prev_byte, prev_byte2, literal_context_lut);
-        ContextBlockSplitterAddSymbol(&arena->lit_blocks.ctx, m, literal,
-                                      static_context_map[context]);
-        if (BROTLI_IS_OOM(m)) return;
+    size_t ins_rem = commands[i].insert_len_;
+    BlockSplitterAddSymbolCommand(&arena->cmd_or_b64.cmd, commands[i].cmd_prefix_);
+    if (num_contexts == 1) {
+      while (ins_rem != 0) {
+        BlockSplitterLiteral* lit_s = &arena->lit_blocks.plain;
+        const size_t lit_rem = lit_s->target_block_size_ - lit_s->block_size_;
+        const size_t pos_masked = pos & mask;
+        const size_t avail_m1 = mask - pos_masked;
+        size_t chunk = BROTLI_MIN(size_t, ins_rem, lit_rem);
+        const uint8_t* p = &ringbuffer[pos_masked];
+        HistogramLiteral* lit_h =
+            &lit_s->histograms_[lit_s->curr_histogram_ix_];
+        uint32_t* BROTLI_RESTRICT ldata = lit_h->data_;
+        size_t k = 0;
+        if (BROTLI_PREDICT_FALSE(chunk - 1 > avail_m1)) {
+          chunk = avail_m1 + 1;
+        }
+        lit_h->total_count_ += chunk;
+        for (; k + 4 <= chunk; k += 4) {
+          ++ldata[p[k]];
+          ++ldata[p[k + 1]];
+          ++ldata[p[k + 2]];
+          ++ldata[p[k + 3]];
+        }
+        for (; k < chunk; ++k) {
+          ++ldata[p[k]];
+        }
+        pos += chunk;
+        ins_rem -= chunk;
+        lit_s->block_size_ += chunk;
+        if (BROTLI_PREDICT_FALSE(
+                lit_s->block_size_ == lit_s->target_block_size_)) {
+          BlockSplitterFinishBlockLiteral(lit_s, /* is_final = */ BROTLI_FALSE);
+        }
       }
-      prev_byte2 = prev_byte;
-      prev_byte = literal;
-      ++pos;
-    }
-    pos += CommandCopyLen(&cmd);
-    if (CommandCopyLen(&cmd)) {
-      prev_byte2 = ringbuffer[(pos - 2) & mask];
-      prev_byte = ringbuffer[(pos - 1) & mask];
-      if (cmd.cmd_prefix_ >= 128) {
-        BlockSplitterAddSymbolDistance(
-            &arena->dist_blocks, cmd.dist_prefix_ & 0x3FF);
+      {
+        const uint32_t copy_len = CommandCopyLen(&commands[i]);
+        pos += copy_len;
+        if (copy_len != 0 && commands[i].cmd_prefix_ >= 128) {
+          BlockSplitterAddSymbolDistance(
+              &arena->dist_blocks, commands[i].dist_prefix_ & 0x3FFu);
+        }
+      }
+    } else {
+      while (ins_rem != 0) {
+        ContextBlockSplitter* ctx_s = &arena->lit_blocks.ctx;
+        const size_t lit_rem = ctx_s->target_block_size_ - ctx_s->block_size_;
+        const size_t pos_masked = pos & mask;
+        const size_t avail_m1 = mask - pos_masked;
+        size_t chunk = BROTLI_MIN(size_t, ins_rem, lit_rem);
+        const uint8_t* p = &ringbuffer[pos_masked];
+        HistogramLiteral* ctx_h =
+            &ctx_s->histograms_[ctx_s->curr_histogram_ix_];
+        const uint8_t* lut0 = &literal_context_lut[0];
+        const uint8_t* lut1 = &literal_context_lut[256];
+        size_t k = 0;
+        if (BROTLI_PREDICT_FALSE(chunk - 1 > avail_m1)) {
+          chunk = avail_m1 + 1;
+        }
+        for (; k + 2 <= chunk; k += 2) {
+          const uint8_t lit0 = p[k];
+          const uint8_t lit1 = p[k + 1];
+          const size_t c0 =
+              static_context_map[lut0[prev_byte] | lut1[prev_byte2]];
+          const size_t c1 =
+              static_context_map[lut0[lit0] | lut1[prev_byte]];
+          HistogramLiteral* h0 = &ctx_h[c0];
+          HistogramLiteral* h1 = &ctx_h[c1];
+          ++h0->data_[lit0];
+          ++h0->total_count_;
+          ++h1->data_[lit1];
+          ++h1->total_count_;
+          prev_byte2 = lit0;
+          prev_byte = lit1;
+        }
+        if (k < chunk) {
+          const uint8_t literal = p[k];
+          const size_t c =
+              static_context_map[lut0[prev_byte] | lut1[prev_byte2]];
+          HistogramLiteral* h = &ctx_h[c];
+          ++h->data_[literal];
+          ++h->total_count_;
+          prev_byte2 = prev_byte;
+          prev_byte = literal;
+        }
+        pos += chunk;
+        ins_rem -= chunk;
+        ctx_s->block_size_ += chunk;
+        if (BROTLI_PREDICT_FALSE(
+                ctx_s->block_size_ == ctx_s->target_block_size_)) {
+          ContextBlockSplitterFinishBlock(ctx_s, m,
+              /* is_final = */ BROTLI_FALSE);
+          if (BROTLI_IS_OOM(m)) return;
+        }
+      }
+      {
+        const uint32_t copy_len = CommandCopyLen(&commands[i]);
+        pos += copy_len;
+        if (copy_len != 0) {
+          const size_t end_masked = pos & mask;
+          if (BROTLI_PREDICT_TRUE(end_masked >= 2)) {
+            prev_byte2 = ringbuffer[end_masked - 2];
+            prev_byte = ringbuffer[end_masked - 1];
+          } else {
+            prev_byte2 = ringbuffer[(pos - 2) & mask];
+            prev_byte = ringbuffer[(pos - 1) & mask];
+          }
+          if (commands[i].cmd_prefix_ >= 128) {
+            BlockSplitterAddSymbolDistance(
+                &arena->dist_blocks, commands[i].dist_prefix_ & 0x3FFu);
+          }
+        }
       }
     }
   }
@@ -776,9 +891,14 @@ static BROTLI_INLINE void BrotliBuildMetaBlockGreedyInternal(
     if (BROTLI_IS_OOM(m)) return;
   }
 
+  BlockSplitterFinishBlockCommand(
+      &arena->cmd_or_b64.cmd, /* is_final = */ BROTLI_TRUE);
+  BlockSplitterFinishBlockDistance(
+      &arena->dist_blocks, /* is_final = */ BROTLI_TRUE);
+
   if (num_base64_regions > 0 && mb->literal_split.num_types < 256 &&
       mb->literal_histograms_size + num_contexts <= 256) {
-    Base64Region local_b64[256];
+    Base64Region* local_b64 = arena->cmd_or_b64.b64;
     size_t safe_num_b64 = BROTLI_MIN(size_t, num_base64_regions, 256);
     MapBase64RegionsToLiteralPositions(commands, n_commands, start_pos,
                                        base64_regions, safe_num_b64,
@@ -804,11 +924,6 @@ static BROTLI_INLINE void BrotliBuildMetaBlockGreedyInternal(
       mb->literal_histograms_size += num_b64_histos;
     }
   }
-
-  BlockSplitterFinishBlockCommand(
-      &arena->cmd_blocks, /* is_final = */ BROTLI_TRUE);
-  BlockSplitterFinishBlockDistance(
-      &arena->dist_blocks, /* is_final = */ BROTLI_TRUE);
 
   if (num_contexts > 1) {
     MapStaticContexts(m, num_contexts, static_context_map, mb);
@@ -837,23 +952,86 @@ void BrotliBuildMetaBlockGreedy(
   BROTLI_FREE(m, arena);
 }
 
+static BROTLI_INLINE BROTLI_BOOL HistogramHasAtLeast16NonZeros(
+    size_t total_count, size_t length, const uint32_t* counts) {
+  size_t nonzero = 0;
+  size_t k = 0;
+  if (total_count < 16) return BROTLI_FALSE;
+#if defined(__SSE2__) && !defined(BROTLI_BUILD_PORTABLE)
+  {
+    const __m128i zero = _mm_setzero_si128();
+    for (; k + 16 <= length; k += 16) {
+      __m128i z = _mm_cmpeq_epi32(
+          _mm_loadu_si128((const __m128i*)&counts[k]), zero);
+      z = _mm_add_epi32(
+          z, _mm_cmpeq_epi32(
+                 _mm_loadu_si128((const __m128i*)&counts[k + 4]), zero));
+      z = _mm_add_epi32(
+          z, _mm_cmpeq_epi32(
+                 _mm_loadu_si128((const __m128i*)&counts[k + 8]), zero));
+      z = _mm_add_epi32(
+          z, _mm_cmpeq_epi32(
+                 _mm_loadu_si128((const __m128i*)&counts[k + 12]), zero));
+      z = _mm_add_epi32(z, _mm_srli_si128(z, 8));
+      z = _mm_add_epi32(z, _mm_srli_si128(z, 4));
+      nonzero += (size_t)(16u + (uint32_t)_mm_cvtsi128_si32(z));
+      if (nonzero >= 16) return BROTLI_TRUE;
+    }
+    for (; k + 4 <= length; k += 4) {
+      __m128i z = _mm_cmpeq_epi32(
+          _mm_loadu_si128((const __m128i*)&counts[k]), zero);
+      z = _mm_add_epi32(z, _mm_srli_si128(z, 8));
+      z = _mm_add_epi32(z, _mm_srli_si128(z, 4));
+      nonzero += (size_t)(4u + (uint32_t)_mm_cvtsi128_si32(z));
+    }
+    if (k < length) {
+      if (counts[k] != 0) ++nonzero;
+      if (k + 1 < length && counts[k + 1] != 0) ++nonzero;
+      if (k + 2 < length && counts[k + 2] != 0) ++nonzero;
+    }
+    return TO_BROTLI_BOOL(nonzero >= 16);
+  }
+#else
+  for (; k < length; ++k) {
+    if (counts[k] != 0) {
+      if (++nonzero >= 16) return BROTLI_TRUE;
+    }
+  }
+  return BROTLI_FALSE;
+#endif
+}
+
 void BrotliOptimizeHistograms(uint32_t num_distance_codes,
                               MetaBlockSplit* mb) {
   uint8_t good_for_rle[BROTLI_NUM_COMMAND_SYMBOLS];
-  size_t i;
-  for (i = 0; i < mb->literal_histograms_size; ++i) {
-    BrotliOptimizeHuffmanCountsForRle(256, mb->literal_histograms[i].data_,
-                                      good_for_rle);
+  size_t n;
+  {
+    HistogramLiteral* h = mb->literal_histograms;
+    for (n = mb->literal_histograms_size; n != 0; --n, ++h) {
+      if (HistogramHasAtLeast16NonZeros(h->total_count_, 256, h->data_)) {
+        BrotliOptimizeHuffmanCountsForRle(256, h->data_, good_for_rle);
+      }
+    }
   }
-  for (i = 0; i < mb->command_histograms_size; ++i) {
-    BrotliOptimizeHuffmanCountsForRle(BROTLI_NUM_COMMAND_SYMBOLS,
-                                      mb->command_histograms[i].data_,
-                                      good_for_rle);
+  {
+    HistogramCommand* h = mb->command_histograms;
+    for (n = mb->command_histograms_size; n != 0; --n, ++h) {
+      if (HistogramHasAtLeast16NonZeros(
+              h->total_count_, BROTLI_NUM_COMMAND_SYMBOLS, h->data_)) {
+        BrotliOptimizeHuffmanCountsForRle(
+            BROTLI_NUM_COMMAND_SYMBOLS, h->data_, good_for_rle);
+      }
+    }
   }
-  for (i = 0; i < mb->distance_histograms_size; ++i) {
-    BrotliOptimizeHuffmanCountsForRle(num_distance_codes,
-                                      mb->distance_histograms[i].data_,
-                                      good_for_rle);
+  {
+    HistogramDistance* h = mb->distance_histograms;
+    for (n = mb->distance_histograms_size; n != 0; --n, ++h) {
+      if (HistogramHasAtLeast16NonZeros(
+              h->total_count_, num_distance_codes, h->data_)) {
+        BrotliOptimizeHuffmanCountsForRle(
+            num_distance_codes, h->data_, good_for_rle);
+      }
+    }
   }
 }
 

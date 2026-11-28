@@ -1,48 +1,39 @@
 /* NOLINT(build/header_guard) */
 /* Copyright 2010 Google Inc. All Rights Reserved.
+
    Distributed under MIT license.
    See file LICENSE for detail or copy at https://opensource.org/licenses/MIT
 */
+
 /* template parameters: FN */
-/* A (forgetful) hash table to the data seen by the compressor, to
-   help create backward references to previous data.
-   This is a hash map of fixed size (bucket_size_) to a ring buffer of
-   fixed size (block_size_). The ring buffer contains the last block_size_
-   index positions of the given hash key in the compressed data. */
+
 #define HashLongestMatch HASHER()
+
 #define TAG_HASH_BITS 8
 #define TAG_HASH_MASK ((1 << TAG_HASH_BITS) - 1)
+
 static BROTLI_INLINE size_t FN(HashTypeLength)(void) { return 4; }
 static BROTLI_INLINE size_t FN(StoreLookahead)(void) { return 4; }
-/* HashBytes is the function that chooses the bucket to place the address in. */
-static uint32_t FN(HashBytes)(
+
+static BROTLI_INLINE uint32_t FN(HashBytes)(
     const uint8_t* BROTLI_RESTRICT data, const int shift) {
   uint32_t h = BROTLI_UNALIGNED_LOAD32LE(data) * kHashMul32;
-  /* The higher bits contain more mixture from the multiplication,
-     so we take our results from there. */
   return (uint32_t)(h >> shift);
 }
+
 typedef struct HashLongestMatch {
-  /* Number of hash buckets. */
   size_t bucket_size_;
-  /* Only block_size_ newest backward references are kept,
-     and the older are forgotten. */
   size_t block_size_;
-  /* Left-shift for computing hash bucket index from hash value. */
   int hash_shift_;
-  /* Mask for accessing entries in a block (in a ring-buffer manner). */
   uint32_t block_mask_;
   int block_bits_;
   int num_last_distances_to_check_;
-  /* Shortcuts. */
   HasherCommon* common_;
-  /* --- Dynamic size members --- */
-  /* Number of entries in a particular bucket. */
-  uint16_t* num_;  /* uint16_t[bucket_size]; */
+  uint16_t* num_;
   uint8_t* tags_;
-  /* Buckets containing block_size_ of backward references. */
-  uint32_t* buckets_;  /* uint32_t[bucket_size * block_size]; */
+  uint32_t* buckets_;
 } HashLongestMatch;
+
 static void FN(Initialize)(
     HasherCommon* common, HashLongestMatch* BROTLI_RESTRICT self,
     const BrotliEncoderParams* params) {
@@ -50,20 +41,20 @@ static void FN(Initialize)(
   BROTLI_UNUSED(params);
   self->hash_shift_ = 32 - common->params.bucket_bits - TAG_HASH_BITS;
   self->bucket_size_ = (size_t)1 << common->params.bucket_bits;
+  self->block_bits_ = common->params.block_bits;
   self->block_size_ = (size_t)1 << common->params.block_bits;
   self->block_mask_ = (uint32_t)(self->block_size_ - 1);
+  self->num_last_distances_to_check_ =
+      common->params.num_last_distances_to_check;
   self->num_ = (uint16_t*)common->extra[0];
   self->tags_ = (uint8_t*)common->extra[1];
   self->buckets_ = (uint32_t*)common->extra[2];
-  self->block_bits_ = common->params.block_bits;
-  self->num_last_distances_to_check_ =
-      common->params.num_last_distances_to_check;
 }
+
 static void FN(Prepare)(
     HashLongestMatch* BROTLI_RESTRICT self, BROTLI_BOOL one_shot,
     size_t input_size, const uint8_t* BROTLI_RESTRICT data) {
   uint16_t* BROTLI_RESTRICT num = self->num_;
-  /* Partial preparation is 100 times slower (per socket). */
   size_t partial_prepare_threshold = self->bucket_size_ >> 6;
   if (one_shot && input_size <= partial_prepare_threshold) {
     size_t i;
@@ -73,10 +64,10 @@ static void FN(Prepare)(
       num[key] = 65535;
     }
   } else {
-    /* Set all the bytes of num to 255, which makes each uint16_t 65535. */
     memset(num, 255, self->bucket_size_ * sizeof(num[0]));
   }
 }
+
 static BROTLI_INLINE void FN(HashMemAllocInBytes)(
     const BrotliEncoderParams* params, BROTLI_BOOL one_shot,
     size_t input_size, size_t* alloc_size) {
@@ -88,59 +79,111 @@ static BROTLI_INLINE void FN(HashMemAllocInBytes)(
   alloc_size[1] = sizeof(uint8_t) * bucket_size * block_size;
   alloc_size[2] = sizeof(uint32_t) * bucket_size * block_size;
 }
-/* Look at 4 bytes at &data[ix & mask].
-   Compute a hash from these, and store the value of ix at that position. */
+
 static BROTLI_INLINE void FN(Store)(
     HashLongestMatch* BROTLI_RESTRICT self, const uint8_t* BROTLI_RESTRICT data,
     const size_t mask, const size_t ix) {
   uint16_t* BROTLI_RESTRICT num = self->num_;
   uint8_t* BROTLI_RESTRICT tags = self->tags_;
   uint32_t* BROTLI_RESTRICT buckets = self->buckets_;
-  const size_t hash = FN(HashBytes)(&data[ix & mask], self->hash_shift_);
+  const size_t hash =
+      FN(HashBytes)(&data[ix & mask], self->hash_shift_);
   const size_t key = hash >> TAG_HASH_BITS;
-  const uint8_t tag = hash & TAG_HASH_MASK;
-  const size_t minor_ix = num[key] & self->block_mask_;
-  const size_t offset = minor_ix + (key << self->block_bits_);
-  --num[key];
+  const uint8_t tag = (uint8_t)(hash & TAG_HASH_MASK);
+  const uint16_t cur_num = num[key];
+  const size_t offset =
+      ((size_t)cur_num & self->block_mask_) + (key << self->block_bits_);
+  num[key] = (uint16_t)(cur_num - 1u);
   buckets[offset] = (uint32_t)ix;
   tags[offset] = tag;
 }
+
 static BROTLI_INLINE void FN(StoreRange)(HashLongestMatch* BROTLI_RESTRICT self,
     const uint8_t* BROTLI_RESTRICT data, const size_t mask,
     const size_t ix_start, const size_t ix_end) {
-  size_t i;
-  for (i = ix_start; i < ix_end; ++i) {
-    FN(Store)(self, data, mask, i);
+  uint16_t* BROTLI_RESTRICT num;
+  uint8_t* BROTLI_RESTRICT tags;
+  uint32_t* BROTLI_RESTRICT buckets;
+  size_t block_mask;
+  size_t block_bits;
+  size_t i = ix_start;
+  size_t start_masked;
+  int hash_shift;
+  if (i >= ix_end) {
+    return;
+  }
+  num = self->num_;
+  tags = self->tags_;
+  buckets = self->buckets_;
+  hash_shift = self->hash_shift_;
+  block_mask = (size_t)self->block_mask_;
+  block_bits = (size_t)self->block_bits_;
+  start_masked = i & mask;
+  if (BROTLI_PREDICT_TRUE((ix_end - i) + 3u <= mask - start_masked)) {
+    const uint8_t* BROTLI_RESTRICT p = data + start_masked;
+    for (; i + 4u <= ix_end; i += 4u, p += 4) {
+      const uint64_t w = BROTLI_UNALIGNED_LOAD64LE(p);
+      const uint32_t h0 = ((uint32_t)w * kHashMul32) >> hash_shift;
+      const uint32_t h1 = ((uint32_t)(w >> 8) * kHashMul32) >> hash_shift;
+      const uint32_t h2 = ((uint32_t)(w >> 16) * kHashMul32) >> hash_shift;
+      const uint32_t h3 = ((uint32_t)(w >> 24) * kHashMul32) >> hash_shift;
+      const size_t k0 = (size_t)(h0 >> TAG_HASH_BITS);
+      const size_t k1 = (size_t)(h1 >> TAG_HASH_BITS);
+      const size_t k2 = (size_t)(h2 >> TAG_HASH_BITS);
+      const size_t k3 = (size_t)(h3 >> TAG_HASH_BITS);
+      uint16_t n0, n1, n2, n3;
+      size_t o0, o1, o2, o3;
+      n0 = num[k0];
+      num[k0] = (uint16_t)(n0 - 1u);
+      o0 = (k0 << block_bits) + ((size_t)n0 & block_mask);
+      n1 = num[k1];
+      num[k1] = (uint16_t)(n1 - 1u);
+      o1 = (k1 << block_bits) + ((size_t)n1 & block_mask);
+      n2 = num[k2];
+      num[k2] = (uint16_t)(n2 - 1u);
+      o2 = (k2 << block_bits) + ((size_t)n2 & block_mask);
+      n3 = num[k3];
+      num[k3] = (uint16_t)(n3 - 1u);
+      o3 = (k3 << block_bits) + ((size_t)n3 & block_mask);
+      buckets[o0] = (uint32_t)i;
+      buckets[o1] = (uint32_t)(i + 1u);
+      buckets[o2] = (uint32_t)(i + 2u);
+      buckets[o3] = (uint32_t)(i + 3u);
+      tags[o0] = (uint8_t)h0;
+      tags[o1] = (uint8_t)h1;
+      tags[o2] = (uint8_t)h2;
+      tags[o3] = (uint8_t)h3;
+    }
+  }
+  for (; i < ix_end; ++i) {
+    const size_t hash = FN(HashBytes)(&data[i & mask], hash_shift);
+    const size_t key = hash >> TAG_HASH_BITS;
+    const uint16_t cur_num = num[key];
+    const size_t offset =
+        (key << block_bits) + ((size_t)cur_num & block_mask);
+    num[key] = (uint16_t)(cur_num - 1u);
+    buckets[offset] = (uint32_t)i;
+    tags[offset] = (uint8_t)hash;
   }
 }
+
 static BROTLI_INLINE void FN(StitchToPreviousBlock)(
     HashLongestMatch* BROTLI_RESTRICT self,
     size_t num_bytes, size_t position, const uint8_t* ringbuffer,
     size_t ringbuffer_mask) {
   if (num_bytes >= FN(HashTypeLength)() - 1 && position >= 3) {
-    /* Prepare the hashes for three last bytes of the last write.
-       These could not be calculated before, since they require knowledge
-       of both the previous and the current block. */
     FN(Store)(self, ringbuffer, ringbuffer_mask, position - 3);
     FN(Store)(self, ringbuffer, ringbuffer_mask, position - 2);
     FN(Store)(self, ringbuffer, ringbuffer_mask, position - 1);
   }
 }
+
 static BROTLI_INLINE void FN(PrepareDistanceCache)(
     HashLongestMatch* BROTLI_RESTRICT self,
     int* BROTLI_RESTRICT distance_cache) {
   PrepareDistanceCache(distance_cache, self->num_last_distances_to_check_);
 }
 
-/* Find a longest backward match of &data[cur_ix] up to the length of
-   max_length and stores the position cur_ix in the hash table.
-   REQUIRES: FN(PrepareDistanceCache) must be invoked for current distance cache
-             values; if this method is invoked repeatedly with the same distance
-             cache values, it is enough to invoke FN(PrepareDistanceCache) once.
-   Does not look for matches longer than max_length.
-   Does not look for matches further away than max_backward.
-   Writes the best match into |out|.
-   |out|->score is updated only if a better match is found. */
 static BROTLI_INLINE void FN(FindLongestMatch)(
     HashLongestMatch* BROTLI_RESTRICT self,
     const BrotliEncoderDictionary* dictionary,
@@ -149,128 +192,141 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
     const size_t max_length, const size_t max_backward,
     const size_t dictionary_distance, const size_t max_distance,
     HasherSearchResult* BROTLI_RESTRICT out) {
-  uint16_t* BROTLI_RESTRICT num = self->num_;
-  uint32_t* BROTLI_RESTRICT buckets = self->buckets_;
-  uint8_t* BROTLI_RESTRICT tags = self->tags_;
   const size_t cur_ix_masked = cur_ix & ring_buffer_mask;
-  /* Don't accept a short copy from far away. */
-  score_t min_score = out->score;
+  const score_t min_score = out->score;
   score_t best_score = out->score;
   size_t best_len = out->len;
-  size_t i;
-  /* Precalculate the hash key and prefetch the bucket. */
-  const uint32_t hash =
-      FN(HashBytes)(&data[cur_ix_masked], self->hash_shift_);
-  const uint32_t key = hash >> TAG_HASH_BITS;
-  uint32_t* BROTLI_RESTRICT bucket = &buckets[key << self->block_bits_];
-  uint8_t* BROTLI_RESTRICT tag_bucket = &tags[key << self->block_bits_];
-  PREFETCH_L1(bucket);
-  PREFETCH_L1(tag_bucket);
-  if (self->block_bits_ > 4) PREFETCH_L1(bucket + 16);
+  size_t hash;
+  {
+    const int hash_shift = self->hash_shift_;
+    const int block_bits = self->block_bits_;
+    size_t key_sh;
+    hash = (size_t)FN(HashBytes)(&data[cur_ix_masked], hash_shift);
+    key_sh = (hash >> TAG_HASH_BITS) << block_bits;
+    PREFETCH_L1(&self->buckets_[key_sh]);
+    PREFETCH_L1(&self->tags_[key_sh]);
+    if (block_bits > 4) PREFETCH_L1(&self->buckets_[key_sh + 16u]);
+  }
   out->len = 0;
   out->len_code_delta = 0;
 
-  /* Try last distance first. */
-  for (i = 0; i < (size_t)self->num_last_distances_to_check_; ++i) {
-    const size_t backward = (size_t)distance_cache[i];
-    size_t prev_ix = (size_t)(cur_ix - backward);
-    if (prev_ix >= cur_ix) {
-      continue;
-    }
-    if (BROTLI_PREDICT_FALSE(backward > max_backward)) {
-      continue;
-    }
-    prev_ix &= ring_buffer_mask;
-
-    if (cur_ix_masked + best_len > ring_buffer_mask) {
-      break;
-    }
-    if (prev_ix + best_len > ring_buffer_mask ||
-        data[cur_ix_masked + best_len] != data[prev_ix + best_len]) {
-      continue;
-    }
-    {
-      const size_t len = FindMatchLengthWithLimit(&data[prev_ix],
-                                                  &data[cur_ix_masked],
-                                                  max_length);
-      if (len >= 3 || (len == 2 && i < 2)) {
-        /* Comparing for >= 2 does not change the semantics, but just saves for
-           a few unnecessary binary logarithms in backward reference score,
-           since we are not interested in such short matches. */
-        score_t score = BackwardReferenceScoreUsingLastDistance(len);
-        if (best_score < score) {
-          if (i != 0) score -= BackwardReferencePenaltyUsingLastDistance(i);
-          if (best_score < score) {
-            best_score = score;
-            best_len = len;
-            out->len = best_len;
-            out->distance = backward;
-            out->score = best_score;
-          }
-        }
+  if (BROTLI_PREDICT_TRUE(cur_ix_masked + best_len <= ring_buffer_mask)) {
+    const size_t num_distances = (size_t)self->num_last_distances_to_check_;
+    const size_t safe_max_backward = BROTLI_MIN(size_t, cur_ix, max_backward);
+    size_t max_prev_ix = ring_buffer_mask - best_len;
+    uint8_t best_byte = data[cur_ix_masked + best_len];
+    size_t i;
+    for (i = 0; i < num_distances; ++i) {
+      const size_t backward = (size_t)distance_cache[i];
+      size_t prev_ix;
+      if ((size_t)(backward - 1u) >= safe_max_backward) {
+        continue;
       }
-    }
-  }
-  /* we require matches of len >4, so increase best_len to 3, so we can compare
-   * 4 bytes all the time. */
-  if (best_len < 3) {
-    best_len = 3;
-  }
-  {
-    const uint8_t tag = hash & TAG_HASH_MASK;
-    const size_t head = (num[key] + 1) & self->block_mask_;
-    uint64_t matches =
-        GetMatchingTagMask(self->block_size_ / 16, tag, tag_bucket, head);
-    /* Mask off any matches from uninitialized tags. */
-    uint16_t n = 65535 - num[key];
-    uint64_t block_has_unused_slots = self->block_size_ > n;
-    uint64_t mask = (block_has_unused_slots << (n & (64 - 1))) - 1;
-    matches &= mask;
-    for (; matches > 0; matches &= (matches - 1)) {
-      const size_t rb_index =
-          (head + (size_t)BROTLI_TZCNT64(matches)) & self->block_mask_;
-      size_t prev_ix = bucket[rb_index];
-      const size_t backward = cur_ix - prev_ix;
-      if (BROTLI_PREDICT_FALSE(backward > max_backward)) {
-        break;
-      }
-      prev_ix &= ring_buffer_mask;
-      if (cur_ix_masked + best_len > ring_buffer_mask) {
-        break;
-      }
-      if (prev_ix + best_len > ring_buffer_mask ||
-          /* compare 4 bytes ending at best_len + 1 */
-          BrotliUnalignedRead32(&data[cur_ix_masked + best_len - 3]) !=
-              BrotliUnalignedRead32(&data[prev_ix + best_len - 3])) {
+      prev_ix = (cur_ix - backward) & ring_buffer_mask;
+      if (BROTLI_PREDICT_FALSE(prev_ix > max_prev_ix) ||
+          data[prev_ix + best_len] != best_byte) {
         continue;
       }
       {
         const size_t len = FindMatchLengthWithLimit(&data[prev_ix],
                                                     &data[cur_ix_masked],
                                                     max_length);
-        if (len >= 4) {
-          /* Comparing for >= 3 does not change the semantics, but just saves
-             for a few unnecessary binary logarithms in backward reference
-             score, since we are not interested in such short matches. */
-          score_t score = BackwardReferenceScore(len, backward);
+        if (len >= 3 || (len == 2 && i < 2)) {
+          score_t score = BackwardReferenceScoreUsingLastDistance(len);
           if (best_score < score) {
-            best_score = score;
-            best_len = len;
-            out->len = best_len;
-            out->distance = backward;
-            out->score = best_score;
+            if (i != 0) score -= BackwardReferencePenaltyUsingLastDistance(i);
+            if (best_score < score) {
+              best_score = score;
+              best_len = len;
+              out->len = len;
+              out->distance = backward;
+              out->score = score;
+              if (BROTLI_PREDICT_FALSE(
+                      cur_ix_masked + len > ring_buffer_mask)) {
+                break;
+              }
+              max_prev_ix = ring_buffer_mask - len;
+              best_byte = data[cur_ix_masked + len];
+            }
           }
         }
       }
     }
-    bucket[num[key] & self->block_mask_] = (uint32_t)cur_ix;
-    tag_bucket[num[key] & self->block_mask_] = tag;
-    --num[key];
   }
-  if (min_score == out->score) {
+  if (best_len < 3u) {
+    best_len = 3u;
+  }
+  {
+    const size_t key = hash >> TAG_HASH_BITS;
+    const uint8_t tag = (uint8_t)(hash & TAG_HASH_MASK);
+    uint16_t* BROTLI_RESTRICT num = self->num_;
+    const int block_bits = self->block_bits_;
+    const size_t block_mask = (size_t)self->block_mask_;
+    uint32_t* BROTLI_RESTRICT bucket = &self->buckets_[key << block_bits];
+    uint8_t* BROTLI_RESTRICT tag_bucket = &self->tags_[key << block_bits];
+    const uint16_t cur_num = num[key];
+    const size_t write_slot = (size_t)cur_num & block_mask;
+    num[key] = (uint16_t)(cur_num - 1u);
+    if (cur_num != 65535u &&
+        BROTLI_PREDICT_TRUE(cur_ix_masked + best_len <= ring_buffer_mask)) {
+      const size_t head = (write_slot + 1u) & block_mask;
+      const uint16_t n = (uint16_t)(65535u - cur_num);
+      const size_t block_size = (size_t)1 << block_bits;
+      uint64_t matches =
+          GetMatchingTagMask(block_size >> 4, tag, tag_bucket, head) &
+          ((((uint64_t)(block_size > n)) << (n & 63u)) - 1u);
+      if (matches != 0) {
+        size_t max_prev_ix = ring_buffer_mask - best_len;
+        const uint8_t* data_end = data + best_len;
+        uint32_t tail4 = BrotliUnalignedRead32(data_end + cur_ix_masked - 3);
+        do {
+          const size_t rb_index =
+              (head + (size_t)BROTLI_TZCNT64(matches)) & block_mask;
+          size_t prev_ix = bucket[rb_index];
+          const size_t backward = cur_ix - prev_ix;
+          if (BROTLI_PREDICT_FALSE(backward > max_backward)) {
+            break;
+          }
+          prev_ix &= ring_buffer_mask;
+          if (BROTLI_PREDICT_TRUE(prev_ix <= max_prev_ix) &&
+              BROTLI_PREDICT_FALSE(
+                  BrotliUnalignedRead32(data_end + prev_ix - 3) == tail4) &&
+              BrotliUnalignedRead32(data + prev_ix) ==
+                  BrotliUnalignedRead32(data + cur_ix_masked)) {
+            const size_t len = FindMatchLengthWithLimit(&data[prev_ix],
+                                                        &data[cur_ix_masked],
+                                                        max_length);
+            const score_t score = BackwardReferenceScore(len, backward);
+            if (best_score < score) {
+              best_score = score;
+              out->len = len;
+              out->distance = backward;
+              out->score = score;
+              if (BROTLI_PREDICT_FALSE(
+                      len >= max_length ||
+                      cur_ix_masked + len > ring_buffer_mask)) {
+                break;
+              }
+              max_prev_ix = ring_buffer_mask - len;
+              data_end = data + len;
+              tail4 = BrotliUnalignedRead32(data_end + cur_ix_masked - 3);
+            }
+          }
+          matches &= (matches - 1u);
+        } while (matches != 0);
+      }
+    }
+    bucket[write_slot] = (uint32_t)cur_ix;
+    tag_bucket[write_slot] = tag;
+  }
+  if (min_score == out->score &&
+      BROTLI_PREDICT_FALSE(
+          self->common_->dict_num_matches >=
+          (self->common_->dict_num_lookups >> 7))) {
     SearchInStaticDictionary(dictionary,
         self->common_, &data[cur_ix_masked], max_length, dictionary_distance,
         max_distance, out, BROTLI_FALSE);
   }
 }
+
 #undef HashLongestMatch
