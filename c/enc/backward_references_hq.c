@@ -31,12 +31,11 @@ extern "C" {
 
 static const float kInfinity = 1.7e38f;  /* ~= 2 ^ 127 */
 
-static const BROTLI_MODEL("small") uint32_t kDistanceCacheIndex[] = {
-  0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1,
-};
-static const BROTLI_MODEL("small") int kDistanceCacheOffset[] = {
-  0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3
-};
+/* Packed 16-entry short-distance cache index (2 bits/entry) and signed
+   offset + 3 (4 bits/entry). Saves 128 B of .rodata and avoids table loads. */
+#define BROTLI_HQ_DIST_CACHE_INDEX_PACKED 0x555000E4u
+#define BROTLI_HQ_DIST_CACHE_OFFSET_PACKED \
+  BROTLI_MAKE_UINT64_T(0x60514260u, 0x51423333u)
 
 void BrotliInitZopfliNodes(ZopfliNode* array, size_t length) {
   ZopfliNode stub;
@@ -45,7 +44,9 @@ void BrotliInitZopfliNodes(ZopfliNode* array, size_t length) {
   stub.distance = 0;
   stub.dcode_insert_length = 0;
   stub.u.cost = kInfinity;
-  for (i = 0; i < length; ++i) array[i] = stub;
+  for (i = 0; i < length; ++i) {
+    memcpy(&array[i], &stub, sizeof(ZopfliNode));
+  }
 }
 
 static BROTLI_INLINE uint32_t ZopfliNodeCopyLength(const ZopfliNode* self) {
@@ -98,7 +99,7 @@ typedef struct ZopfliCostModel {
   };
 } ZopfliCostModel;
 
-static void InitZopfliCostModel(
+static BROTLI_INLINE void InitZopfliCostModel(
     MemoryManager* m, ZopfliCostModel* self, const BrotliDistanceParams* dist,
     size_t num_bytes) {
   self->num_bytes_ = num_bytes;
@@ -108,13 +109,15 @@ static void InitZopfliCostModel(
   if (BROTLI_IS_OOM(m)) return;
 }
 
-static void CleanupZopfliCostModel(MemoryManager* m, ZopfliCostModel* self) {
+static BROTLI_INLINE void CleanupZopfliCostModel(
+    MemoryManager* m, ZopfliCostModel* self) {
   BROTLI_FREE(m, self->literal_costs_);
   BROTLI_FREE(m, self->cost_dist_);
 }
 
-static void SetCost(const uint32_t* histogram, size_t histogram_size,
-                    BROTLI_BOOL literal_histogram, float* cost) {
+static BROTLI_NOINLINE void SetCost(
+    const uint32_t* BROTLI_RESTRICT histogram, size_t histogram_size,
+    BROTLI_BOOL literal_histogram, float* BROTLI_RESTRICT cost) {
   size_t sum = 0;
   size_t missing_symbol_sum;
   float log2sum;
@@ -132,58 +135,74 @@ static void SetCost(const uint32_t* histogram, size_t histogram_size,
   }
   missing_symbol_cost = (float)FastLog2(missing_symbol_sum) + 2;
   for (i = 0; i < histogram_size; i++) {
+    float c;
     if (histogram[i] == 0) {
       cost[i] = missing_symbol_cost;
       continue;
     }
 
     /* Shannon bits for this symbol. */
-    cost[i] = log2sum - (float)FastLog2(histogram[i]);
+    c = log2sum - (float)FastLog2(histogram[i]);
 
     /* Cannot be coded with less than 1 bit */
-    if (cost[i] < 1) cost[i] = 1;
+    if (c < 1.0f) c = 1.0f;
+    cost[i] = c;
   }
 }
 
-static void ZopfliCostModelSetFromCommands(ZopfliCostModel* self,
-                                           size_t position,
-                                           const uint8_t* ringbuffer,
-                                           size_t ringbuffer_mask,
-                                           const Command* commands,
-                                           size_t num_commands,
-                                           size_t last_insert_len) {
-  ZopfliCostModelArena* arena = &self->arena;
+static BROTLI_INLINE void ZopfliCostModelSetFromCommands(
+    ZopfliCostModel* BROTLI_RESTRICT self,
+    size_t position,
+    const uint8_t* BROTLI_RESTRICT ringbuffer,
+    size_t ringbuffer_mask,
+    const Command* BROTLI_RESTRICT commands,
+    size_t num_commands,
+    size_t last_insert_len) {
+  ZopfliCostModelArena* BROTLI_RESTRICT arena = &self->arena;
+  uint32_t* BROTLI_RESTRICT hist_lit = arena->histogram_literal;
+  uint32_t* BROTLI_RESTRICT hist_cmd = arena->histogram_cmd;
+  uint32_t* BROTLI_RESTRICT hist_dist = arena->histogram_dist;
   size_t pos = position - last_insert_len;
   float min_cost_cmd = kInfinity;
   size_t i;
-  float* cost_cmd = self->cost_cmd_;
+  float* BROTLI_RESTRICT cost_cmd = self->cost_cmd_;
 
-  memset(arena->histogram_literal, 0, sizeof(arena->histogram_literal));
-  memset(arena->histogram_cmd, 0, sizeof(arena->histogram_cmd));
-  memset(arena->histogram_dist, 0, sizeof(arena->histogram_dist));
+  memset(hist_lit, 0, sizeof(arena->histogram_literal));
+  memset(hist_cmd, 0, sizeof(arena->histogram_cmd));
+  memset(hist_dist, 0, sizeof(arena->histogram_dist));
 
   for (i = 0; i < num_commands; i++) {
     size_t inslength = commands[i].insert_len_;
     size_t copylength = CommandCopyLen(&commands[i]);
     size_t distcode = commands[i].dist_prefix_ & 0x3FF;
     size_t cmdcode = commands[i].cmd_prefix_;
-    size_t j;
 
-    arena->histogram_cmd[cmdcode]++;
-    if (cmdcode >= 128) arena->histogram_dist[distcode]++;
+    hist_cmd[cmdcode]++;
+    if (cmdcode >= 128) hist_dist[distcode]++;
 
-    for (j = 0; j < inslength; j++) {
-      arena->histogram_literal[ringbuffer[(pos + j) & ringbuffer_mask]]++;
+    if (inslength != 0) {
+      size_t rb_idx = pos & ringbuffer_mask;
+      if (BROTLI_PREDICT_TRUE(rb_idx + inslength <= ringbuffer_mask + 1u)) {
+        size_t j;
+        for (j = 0; j < inslength; j++) {
+          hist_lit[ringbuffer[rb_idx + j]]++;
+        }
+      } else {
+        size_t j;
+        for (j = 0; j < inslength; j++) {
+          hist_lit[ringbuffer[(pos + j) & ringbuffer_mask]]++;
+        }
+      }
     }
 
     pos += inslength + copylength;
   }
 
-  SetCost(arena->histogram_literal, BROTLI_NUM_LITERAL_SYMBOLS, BROTLI_TRUE,
+  SetCost(hist_lit, BROTLI_NUM_LITERAL_SYMBOLS, BROTLI_TRUE,
           arena->cost_literal);
-  SetCost(arena->histogram_cmd, BROTLI_NUM_COMMAND_SYMBOLS, BROTLI_FALSE,
+  SetCost(hist_cmd, BROTLI_NUM_COMMAND_SYMBOLS, BROTLI_FALSE,
           cost_cmd);
-  SetCost(arena->histogram_dist, self->distance_histogram_size, BROTLI_FALSE,
+  SetCost(hist_dist, self->distance_histogram_size, BROTLI_FALSE,
           self->cost_dist_);
 
   for (i = 0; i < BROTLI_NUM_COMMAND_SYMBOLS; ++i) {
@@ -192,45 +211,71 @@ static void ZopfliCostModelSetFromCommands(ZopfliCostModel* self,
   self->min_cost_cmd_ = min_cost_cmd;
 
   {
-    float* literal_costs = self->literal_costs_;
-    float literal_carry = 0.0;
+    float* BROTLI_RESTRICT literal_costs = self->literal_costs_;
+    const float* BROTLI_RESTRICT cost_lit = arena->cost_literal;
+    float literal_carry = 0.0f;
+    float prev = 0.0f;
     size_t num_bytes = self->num_bytes_;
-    literal_costs[0] = 0.0;
-    for (i = 0; i < num_bytes; ++i) {
-      literal_carry +=
-          arena->cost_literal[ringbuffer[(position + i) & ringbuffer_mask]];
-      literal_costs[i + 1] = literal_costs[i] + literal_carry;
-      literal_carry -= literal_costs[i + 1] - literal_costs[i];
+    size_t rb_pos = position & ringbuffer_mask;
+    size_t first_len =
+        BROTLI_MIN(size_t, num_bytes, ringbuffer_mask + 1u - rb_pos);
+    literal_costs[0] = 0.0f;
+    for (i = 0; i < first_len; ++i) {
+      float next;
+      literal_carry += cost_lit[ringbuffer[rb_pos + i]];
+      next = prev + literal_carry;
+      literal_costs[i + 1] = next;
+      literal_carry -= next - prev;
+      prev = next;
+    }
+    for (; i < num_bytes; ++i) {
+      float next;
+      literal_carry += cost_lit[ringbuffer[(position + i) & ringbuffer_mask]];
+      next = prev + literal_carry;
+      literal_costs[i + 1] = next;
+      literal_carry -= next - prev;
+      prev = next;
     }
   }
 }
 
-static void ZopfliCostModelSetFromLiteralCosts(ZopfliCostModel* self,
-                                               size_t position,
-                                               const uint8_t* ringbuffer,
-                                               size_t ringbuffer_mask) {
-  float* literal_costs = self->literal_costs_;
-  float literal_carry = 0.0;
-  float* cost_dist = self->cost_dist_;
-  float* cost_cmd = self->cost_cmd_;
+static BROTLI_NOINLINE void ZopfliCostModelSetFromLiteralCosts(
+    ZopfliCostModel* BROTLI_RESTRICT self,
+    size_t position,
+    const uint8_t* BROTLI_RESTRICT ringbuffer,
+    size_t ringbuffer_mask) {
+  float* BROTLI_RESTRICT literal_costs = self->literal_costs_;
+  float literal_carry = 0.0f;
+  float prev = 0.0f;
+  float* BROTLI_RESTRICT cost_dist = self->cost_dist_;
+  float* BROTLI_RESTRICT cost_cmd = self->cost_cmd_;
   size_t num_bytes = self->num_bytes_;
   size_t i;
   BrotliEstimateBitCostsForLiterals(position, num_bytes, ringbuffer_mask,
                                     ringbuffer, self->literal_histograms,
                                     &literal_costs[1]);
-  literal_costs[0] = 0.0;
+  literal_costs[0] = 0.0f;
   for (i = 0; i < num_bytes; ++i) {
+    float next;
     literal_carry += literal_costs[i + 1];
-    literal_costs[i + 1] = literal_costs[i] + literal_carry;
-    literal_carry -= literal_costs[i + 1] - literal_costs[i];
+    next = prev + literal_carry;
+    literal_costs[i + 1] = next;
+    literal_carry -= next - prev;
+    prev = next;
   }
   for (i = 0; i < BROTLI_NUM_COMMAND_SYMBOLS; ++i) {
     cost_cmd[i] = (float)FastLog2(11 + (uint32_t)i);
   }
-  for (i = 0; i < self->distance_histogram_size; ++i) {
-    cost_dist[i] = (float)FastLog2(20 + (uint32_t)i);
+  {
+    const size_t dist_size = self->distance_histogram_size;
+    const size_t copy_cnt =
+        BROTLI_MIN(size_t, dist_size, BROTLI_NUM_COMMAND_SYMBOLS - 9u);
+    memcpy(cost_dist, &cost_cmd[9], copy_cnt * sizeof(float));
+    for (i = copy_cnt; i < dist_size; ++i) {
+      cost_dist[i] = (float)FastLog2(20 + (uint32_t)i);
+    }
   }
-  self->min_cost_cmd_ = (float)FastLog2(11);
+  self->min_cost_cmd_ = cost_cmd[0];
 }
 
 static BROTLI_INLINE float ZopfliCostModelGetCommandCost(
@@ -256,10 +301,10 @@ static BROTLI_INLINE float ZopfliCostModelGetMinCostCmd(
 /* REQUIRES: len >= 2, start_pos <= pos */
 /* REQUIRES: cost < kInfinity, nodes[start_pos].cost < kInfinity */
 /* Maintains the "ZopfliNode array invariant". */
-static BROTLI_INLINE void UpdateZopfliNode(ZopfliNode* nodes, size_t pos,
-    size_t start_pos, size_t len, size_t len_code, size_t dist,
+static BROTLI_INLINE void UpdateZopfliNode(ZopfliNode* BROTLI_RESTRICT nodes,
+    size_t pos, size_t start_pos, size_t len, size_t len_code, size_t dist,
     size_t short_code, float cost) {
-  ZopfliNode* next = &nodes[pos + len];
+  ZopfliNode* BROTLI_RESTRICT next = &nodes[pos + len];
   next->length = (uint32_t)(len | ((len + 9u - len_code) << 25));
   next->distance = (uint32_t)dist;
   next->dcode_insert_length = (uint32_t)(
@@ -284,64 +329,69 @@ static BROTLI_INLINE void InitStartPosQueue(StartPosQueue* self) {
   self->idx_ = 0;
 }
 
-static size_t StartPosQueueSize(const StartPosQueue* self) {
+static BROTLI_INLINE size_t StartPosQueueSize(const StartPosQueue* self) {
   return BROTLI_MIN(size_t, self->idx_, 8);
 }
 
-static void StartPosQueuePush(StartPosQueue* self, const PosData* posdata) {
+static BROTLI_INLINE PosData* StartPosQueuePrepareSlot(
+    StartPosQueue* BROTLI_RESTRICT self, float costdiff) {
   size_t offset = ~(self->idx_++) & 7;
   size_t len = StartPosQueueSize(self);
+  PosData* BROTLI_RESTRICT q = self->q_;
   size_t i;
-  PosData* q = self->q_;
-  q[offset] = *posdata;
-  /* Restore the sorted order. In the list of |len| items at most |len - 1|
-     adjacent element comparisons / swaps are required. */
+  /* Restore the sorted order in place without stack PosData swaps. */
   for (i = 1; i < len; ++i) {
-    if (q[offset & 7].costdiff > q[(offset + 1) & 7].costdiff) {
-      BROTLI_SWAP(PosData, q, offset & 7, (offset + 1) & 7);
-    }
+    const size_t cur = offset & 7;
+    const size_t nxt = (offset + 1) & 7;
+    if (!(costdiff > q[nxt].costdiff)) break;
+    q[cur] = q[nxt];
     ++offset;
   }
+  return &q[offset & 7];
 }
 
-static const PosData* StartPosQueueAt(const StartPosQueue* self, size_t k) {
+static BROTLI_INLINE const PosData* StartPosQueueAt(
+    const StartPosQueue* self, size_t k) {
   return &self->q_[(k - self->idx_) & 7];
 }
 
 /* Returns the minimum possible copy length that can improve the cost of any */
 /* future position. */
-static size_t ComputeMinimumCopyLength(const float start_cost,
-                                       const ZopfliNode* nodes,
-                                       const size_t num_bytes,
-                                       const size_t pos) {
+static BROTLI_INLINE size_t ComputeMinimumCopyLength(
+    const float start_cost,
+    const ZopfliNode* BROTLI_RESTRICT nodes,
+    const size_t num_bytes,
+    const size_t pos) {
   /* Compute the minimum possible cost of reaching any future position. */
   float min_cost = start_cost;
   size_t len = 2;
   size_t next_len_bucket = 4;
   size_t next_len_offset = 10;
-  while (pos + len <= num_bytes && nodes[pos + len].u.cost <= min_cost) {
-    /* We already reached (pos + len) with no more cost than the minimum
-       possible cost of reaching anything from this pos, so there is no point in
-       looking for lengths <= len. */
-    ++len;
-    if (len == next_len_offset) {
-      /* We reached the next copy length code bucket, so we add one more
-         extra bit to the minimum cost. */
-      min_cost += 1.0f;
-      next_len_offset += next_len_bucket;
-      next_len_bucket *= 2;
+  const size_t max_len = num_bytes - pos;
+  const ZopfliNode* BROTLI_RESTRICT pnodes = &nodes[pos];
+  while (len <= max_len) {
+    const size_t limit = BROTLI_MIN(size_t, max_len, next_len_offset - 1u);
+    for (; len <= limit; ++len) {
+      if (!(pnodes[len].u.cost <= min_cost)) return len;
     }
+    if (len < next_len_offset) break;
+    /* We reached the next copy length code bucket, so we add one more
+       extra bit to the minimum cost. */
+    min_cost += 1.0f;
+    next_len_offset += next_len_bucket;
+    next_len_bucket <<= 1;
   }
   return len;
 }
 
 /* REQUIRES: nodes[pos].cost < kInfinity
    REQUIRES: nodes[0..pos] satisfies that "ZopfliNode array invariant". */
-static uint32_t ComputeDistanceShortcut(const size_t block_start,
-                                        const size_t pos,
-                                        const size_t max_backward_limit,
-                                        const size_t gap,
-                                        const ZopfliNode* nodes) {
+static BROTLI_INLINE uint32_t ComputeDistanceShortcut(
+    const size_t block_start,
+    const size_t pos,
+    const size_t max_backward_limit,
+    const size_t gap,
+    const ZopfliNode* BROTLI_RESTRICT nodes) {
   const size_t c_len = ZopfliNodeCopyLength(&nodes[pos]);
   const size_t i_len = nodes[pos].dcode_insert_length & 0x7FFFFFF;
   const size_t dist = ZopfliNodeCopyDistance(&nodes[pos]);
@@ -368,10 +418,11 @@ static uint32_t ComputeDistanceShortcut(const size_t block_start,
    starting_dist_cache[0..3].
    REQUIRES: nodes[pos].cost < kInfinity
    REQUIRES: nodes[0..pos] satisfies that "ZopfliNode array invariant". */
-static void ComputeDistanceCache(const size_t pos,
-                                 const int* starting_dist_cache,
-                                 const ZopfliNode* nodes,
-                                 int* dist_cache) {
+static BROTLI_INLINE void ComputeDistanceCache(
+    const size_t pos,
+    const int* BROTLI_RESTRICT starting_dist_cache,
+    const ZopfliNode* BROTLI_RESTRICT nodes,
+    int* BROTLI_RESTRICT dist_cache) {
   int idx = 0;
   size_t p = nodes[pos].u.shortcut;
   while (idx < 4 && p > 0) {
@@ -389,28 +440,83 @@ static void ComputeDistanceCache(const size_t pos,
 
 /* Maintains "ZopfliNode array invariant" and pushes node to the queue, if it
    is eligible. */
-static void EvaluateNode(
+static BROTLI_NOINLINE void EvaluateNode(
     const size_t block_start, const size_t pos, const size_t max_backward_limit,
-    const size_t gap, const int* starting_dist_cache,
-    const ZopfliCostModel* model, StartPosQueue* queue, ZopfliNode* nodes) {
+    const size_t gap, const int* BROTLI_RESTRICT starting_dist_cache,
+    const ZopfliCostModel* BROTLI_RESTRICT model,
+    StartPosQueue* BROTLI_RESTRICT queue, ZopfliNode* BROTLI_RESTRICT nodes) {
   /* Save cost, because ComputeDistanceCache invalidates it. */
-  float node_cost = nodes[pos].u.cost;
-  nodes[pos].u.shortcut = ComputeDistanceShortcut(
-      block_start, pos, max_backward_limit, gap, nodes);
-  if (node_cost <= ZopfliCostModelGetLiteralCosts(model, 0, pos)) {
-    PosData posdata;
-    posdata.pos = pos;
-    posdata.cost = node_cost;
-    posdata.costdiff = node_cost -
-        ZopfliCostModelGetLiteralCosts(model, 0, pos);
-    ComputeDistanceCache(
-        pos, starting_dist_cache, nodes, posdata.distance_cache);
-    StartPosQueuePush(queue, &posdata);
+  const float node_cost = nodes[pos].u.cost;
+  const float lit_cost = model->literal_costs_[pos];
+  if (node_cost <= lit_cost) {
+    const float costdiff = node_cost - lit_cost;
+    const uint32_t shortcut = ComputeDistanceShortcut(
+        block_start, pos, max_backward_limit, gap, nodes);
+    nodes[pos].u.shortcut = shortcut;
+    if (queue->idx_ < 8u ||
+        !(costdiff > queue->q_[(7u - queue->idx_) & 7u].costdiff)) {
+      PosData* BROTLI_RESTRICT dst = StartPosQueuePrepareSlot(queue, costdiff);
+      dst->pos = pos;
+      dst->cost = node_cost;
+      dst->costdiff = costdiff;
+      ComputeDistanceCache(
+          pos, starting_dist_cache, nodes, dst->distance_cache);
+    }
   }
 }
 
+static BROTLI_INLINE uint32_t EncodeCopyDistanceSymbol(
+    const size_t dist, const uint32_t num_direct_codes,
+    const uint32_t postfix_bits, uint32_t* BROTLI_RESTRICT out_numextra) {
+  if (BROTLI_PREDICT_TRUE((num_direct_codes | postfix_bits) == 0 &&
+                          dist != 0)) {
+    const size_t d = dist + 3u;
+    const uint32_t bucket = Log2FloorNonZero(d) - 1u;
+    *out_numextra = bucket;
+    return (14u + (bucket << 1)) + (uint32_t)((d >> bucket) & 1u);
+  } else {
+    const size_t dist_code = dist + BROTLI_NUM_DISTANCE_SHORT_CODES - 1u;
+    uint16_t dist_symbol;
+    uint32_t distextra;
+    PrefixEncodeCopyDistance(
+        dist_code, num_direct_codes, postfix_bits, &dist_symbol, &distextra);
+    *out_numextra = (uint32_t)(dist_symbol >> 10);
+    return (uint32_t)(dist_symbol & 0x3FFu);
+  }
+}
+
+static BROTLI_INLINE size_t RelaxCopyLengthRange(
+    ZopfliNode* BROTLI_RESTRICT nodes, const size_t pos, const size_t start,
+    size_t copy_l, const size_t end_l, const size_t dist,
+    const size_t short_code, const uint16_t inscode,
+    const BROTLI_BOOL use_last, const float base_cost, const float dist_cost,
+    const float* BROTLI_RESTRICT cost_cmd, size_t result) {
+  uint16_t copycode = GetCopyLengthCode(copy_l);
+  for (;;) {
+    const size_t bucket_lim = copycode < 23u ?
+        BROTLI_MIN(size_t, end_l, (size_t)kBrotliCopyBase[copycode + 1u] - 1u) :
+        end_l;
+    const uint16_t cmdcode =
+        CombineLengthCodes(inscode, copycode, use_last);
+    const float step_cost =
+        ((use_last && cmdcode < 128u) ? base_cost : dist_cost) +
+        (float)kBrotliCopyExtra[copycode] +
+        cost_cmd[cmdcode];
+    for (; copy_l <= bucket_lim; ++copy_l) {
+      if (step_cost < nodes[pos + copy_l].u.cost) {
+        UpdateZopfliNode(
+            nodes, pos, start, copy_l, copy_l, dist, short_code, step_cost);
+        if (copy_l > result) result = copy_l;
+      }
+    }
+    if (copy_l > end_l) break;
+    ++copycode;
+  }
+  return result;
+}
+
 /* Returns longest copy length. */
-static size_t UpdateNodes(
+static BROTLI_NOINLINE size_t UpdateNodes(
     const size_t num_bytes, const size_t block_start, const size_t pos,
     const uint8_t* ringbuffer, const size_t ringbuffer_mask,
     const BrotliEncoderParams* params, const size_t max_backward_limit,
@@ -432,8 +538,10 @@ static size_t UpdateNodes(
   const CompoundDictionary* addon = &params->dictionary.compound;
   size_t gap = addon->total_size;
 
-  EvaluateNode(block_start + stream_offset, pos, max_backward_limit, gap,
-      starting_dist_cache, model, queue, nodes);
+  if (nodes[pos].u.cost <= ZopfliCostModelGetLiteralCosts(model, 0, pos)) {
+    EvaluateNode(block_start + stream_offset, pos, max_backward_limit, gap,
+        starting_dist_cache, model, queue, nodes);
+  }
 
   {
     const PosData* posdata = StartPosQueueAt(queue, 0);
@@ -454,28 +562,41 @@ static size_t UpdateNodes(
 
     /* Look for last distance matches using the distance cache from this
        starting position. */
-    size_t best_len = min_len - 1;
+    size_t best_len = min_len - 1u;
     size_t j = 0;
     for (; j < BROTLI_NUM_DISTANCE_SHORT_CODES && best_len < max_len; ++j) {
-      const size_t idx = kDistanceCacheIndex[j];
+      const size_t idx =
+          (BROTLI_HQ_DIST_CACHE_INDEX_PACKED >> (2u * j)) & 3u;
+      const int cache_offset =
+          (int)((BROTLI_HQ_DIST_CACHE_OFFSET_PACKED >> (4u * j)) & 0xFu) - 3;
       const size_t backward =
-          (size_t)(posdata->distance_cache[idx] + kDistanceCacheOffset[j]);
+          (size_t)(posdata->distance_cache[idx] + cache_offset);
       size_t prev_ix = cur_ix - backward;
       size_t len = 0;
       uint8_t continuation = ringbuffer[cur_ix_masked + best_len];
       if (cur_ix_masked + best_len > ringbuffer_mask) {
         break;
       }
-      if (BROTLI_PREDICT_FALSE(backward > dictionary_start + gap)) {
-        /* Word dictionary -> ignore. */
+      if (BROTLI_PREDICT_TRUE(gap == 0)) {
+        if ((size_t)(backward - 1u) >= max_distance) {
+          continue;
+        }
+        prev_ix &= ringbuffer_mask;
+        if (prev_ix + best_len > ringbuffer_mask ||
+            continuation != ringbuffer[prev_ix + best_len] ||
+            BrotliUnalignedRead16(&ringbuffer[prev_ix]) !=
+                BrotliUnalignedRead16(&ringbuffer[cur_ix_masked])) {
+          continue;
+        }
+        len = FindMatchLengthWithLimit(&ringbuffer[prev_ix],
+                                       &ringbuffer[cur_ix_masked],
+                                       max_len);
+      } else if (BROTLI_PREDICT_FALSE(backward > dictionary_start + gap)) {
         continue;
-      }
-      if (backward <= max_distance) {
-        /* Regular backward reference. */
+      } else if (backward <= max_distance) {
         if (prev_ix >= cur_ix) {
           continue;
         }
-
         prev_ix &= ringbuffer_mask;
         if (prev_ix + best_len > ringbuffer_mask ||
             continuation != ringbuffer[prev_ix + best_len]) {
@@ -503,27 +624,16 @@ static size_t UpdateNodes(
                                        &ringbuffer[cur_ix_masked],
                                        limit);
       } else {
-        /* "Gray" area. It is addressable by decoder, but this encoder
-           instance does not have that data -> should not touch it. */
         continue;
       }
-      {
+      if (len > best_len) {
         const float dist_cost = base_cost +
             ZopfliCostModelGetDistanceCost(model, j);
-        size_t l;
-        for (l = best_len + 1; l <= len; ++l) {
-          const uint16_t copycode = GetCopyLengthCode(l);
-          const uint16_t cmdcode =
-              CombineLengthCodes(inscode, copycode, j == 0);
-          const float cost = (cmdcode < 128 ? base_cost : dist_cost) +
-              (float)GetCopyExtra(copycode) +
-              ZopfliCostModelGetCommandCost(model, cmdcode);
-          if (cost < nodes[pos + l].u.cost) {
-            UpdateZopfliNode(nodes, pos, start, l, l, backward, j + 1, cost);
-            result = BROTLI_MAX(size_t, result, l);
-          }
-          best_len = l;
-        }
+        result = RelaxCopyLengthRange(
+            nodes, pos, start, best_len + 1u, len, backward, j + 1u,
+            inscode, TO_BROTLI_BOOL(j == 0), base_cost, dist_cost,
+            model->cost_cmd_, result);
+        best_len = len;
       }
     }
 
@@ -540,40 +650,37 @@ static size_t UpdateNodes(
         size_t dist = match.distance;
         BROTLI_BOOL is_dictionary_match =
             TO_BROTLI_BOOL(dist > dictionary_start + gap);
-        /* We already tried all possible last distance matches, so we can use
-           normal distance code here. */
-        size_t dist_code = dist + BROTLI_NUM_DISTANCE_SHORT_CODES - 1;
-        uint16_t dist_symbol;
-        uint32_t distextra;
         uint32_t distnumextra;
-        float dist_cost;
-        size_t max_match_len;
-        PrefixEncodeCopyDistance(
-            dist_code, params->dist.num_direct_distance_codes,
-            params->dist.distance_postfix_bits, &dist_symbol, &distextra);
-        distnumextra = dist_symbol >> 10;
-        dist_cost = base_cost + (float)distnumextra +
-            ZopfliCostModelGetDistanceCost(model, dist_symbol & 0x3FF);
+        uint32_t dist_sym = EncodeCopyDistanceSymbol(
+            dist, params->dist.num_direct_distance_codes,
+            params->dist.distance_postfix_bits, &distnumextra);
+        float dist_cost = (base_cost + (float)distnumextra) +
+            ZopfliCostModelGetDistanceCost(model, dist_sym);
+        size_t max_match_len = BackwardMatchLength(&match);
 
         /* Try all copy lengths up until the maximum copy length corresponding
            to this distance. If the distance refers to the static dictionary, or
            the maximum length is long enough, try only one maximum length. */
-        max_match_len = BackwardMatchLength(&match);
-        if (len < max_match_len &&
-            (is_dictionary_match || max_match_len > max_zopfli_len)) {
-          len = max_match_len;
-        }
-        for (; len <= max_match_len; ++len) {
-          const size_t len_code =
-              is_dictionary_match ? BackwardMatchLengthCode(&match) : len;
-          const uint16_t copycode = GetCopyLengthCode(len_code);
-          const uint16_t cmdcode = CombineLengthCodes(inscode, copycode, 0);
-          const float cost = dist_cost + (float)GetCopyExtra(copycode) +
-              ZopfliCostModelGetCommandCost(model, cmdcode);
-          if (cost < nodes[pos + len].u.cost) {
-            UpdateZopfliNode(nodes, pos, start, len, len_code, dist, 0, cost);
-            result = BROTLI_MAX(size_t, result, len);
+        if (is_dictionary_match || max_match_len > max_zopfli_len) {
+          if (len <= max_match_len) {
+            const size_t len_code = is_dictionary_match ?
+                BackwardMatchLengthCode(&match) : max_match_len;
+            const uint16_t copycode = GetCopyLengthCode(len_code);
+            const uint16_t cmdcode = CombineLengthCodes(inscode, copycode, 0);
+            const float cost = dist_cost + (float)GetCopyExtra(copycode) +
+                ZopfliCostModelGetCommandCost(model, cmdcode);
+            if (cost < nodes[pos + max_match_len].u.cost) {
+              UpdateZopfliNode(nodes, pos, start, max_match_len, len_code, dist,
+                               0, cost);
+              result = BROTLI_MAX(size_t, result, max_match_len);
+            }
+            len = max_match_len + 1u;
           }
+        } else if (len <= max_match_len) {
+          result = RelaxCopyLengthRange(
+              nodes, pos, start, len, max_match_len, dist, 0, inscode,
+              BROTLI_FALSE, base_cost, dist_cost, model->cost_cmd_, result);
+          len = max_match_len + 1u;
         }
       }
     }
@@ -581,8 +688,8 @@ static size_t UpdateNodes(
   return result;
 }
 
-static size_t ComputeShortestPathFromNodes(size_t num_bytes,
-    ZopfliNode* nodes) {
+static BROTLI_INLINE size_t ComputeShortestPathFromNodes(size_t num_bytes,
+    ZopfliNode* BROTLI_RESTRICT nodes) {
   size_t index = num_bytes;
   size_t num_commands = 0;
   while ((nodes[index].dcode_insert_length & 0x7FFFFFF) == 0 &&
@@ -643,11 +750,14 @@ void BrotliZopfliCreateCommands(const size_t num_bytes,
   *last_insert_len += num_bytes - pos;
 }
 
-static size_t ZopfliIterate(size_t num_bytes, size_t position,
-    const uint8_t* ringbuffer, size_t ringbuffer_mask,
-    const BrotliEncoderParams* params, const size_t gap, const int* dist_cache,
-    const ZopfliCostModel* model, const uint32_t* num_matches,
-    const BackwardMatch* matches, ZopfliNode* nodes) {
+static BROTLI_INLINE size_t ZopfliIterate(size_t num_bytes, size_t position,
+    const uint8_t* BROTLI_RESTRICT ringbuffer, size_t ringbuffer_mask,
+    const BrotliEncoderParams* BROTLI_RESTRICT params, const size_t gap,
+    const int* BROTLI_RESTRICT dist_cache,
+    const ZopfliCostModel* BROTLI_RESTRICT model,
+    const uint32_t* BROTLI_RESTRICT num_matches,
+    const BackwardMatch* BROTLI_RESTRICT matches,
+    ZopfliNode* BROTLI_RESTRICT nodes) {
   const size_t stream_offset = params->stream_offset;
   const size_t max_backward_limit = BROTLI_MAX_BACKWARD_LIMIT(params->lgwin);
   const size_t max_zopfli_len = MaxZopfliLen(params);
@@ -658,33 +768,37 @@ static size_t ZopfliIterate(size_t num_bytes, size_t position,
   nodes[0].u.cost = 0;
   InitStartPosQueue(&queue);
   for (i = 0; i + 3 < num_bytes; i++) {
+    const size_t nm = num_matches[i];
     size_t skip = UpdateNodes(num_bytes, position, i, ringbuffer,
         ringbuffer_mask, params, max_backward_limit, dist_cache,
-        num_matches[i], &matches[cur_match_pos], model, &queue, nodes);
+        nm, &matches[cur_match_pos], model, &queue, nodes);
     if (skip < BROTLI_LONG_COPY_QUICK_STEP) skip = 0;
-    cur_match_pos += num_matches[i];
-    if (num_matches[i] == 1 &&
+    cur_match_pos += nm;
+    if (nm == 1 &&
         BackwardMatchLength(&matches[cur_match_pos - 1]) > max_zopfli_len) {
       skip = BROTLI_MAX(size_t,
           BackwardMatchLength(&matches[cur_match_pos - 1]), skip);
     }
     if (skip > 1) {
-      skip--;
-      while (skip) {
+      const size_t limit = num_bytes - 4;
+      size_t skip_end = i + (skip - 1);
+      if (skip_end > limit) skip_end = limit;
+      while (i < skip_end) {
         i++;
-        if (i + 3 >= num_bytes) break;
-        EvaluateNode(position + stream_offset, i, max_backward_limit, gap,
-            dist_cache, model, &queue, nodes);
+        if (nodes[i].u.cost <= model->literal_costs_[i]) {
+          EvaluateNode(position + stream_offset, i, max_backward_limit, gap,
+              dist_cache, model, &queue, nodes);
+        }
         cur_match_pos += num_matches[i];
-        skip--;
       }
     }
   }
   return ComputeShortestPathFromNodes(num_bytes, nodes);
 }
 
-static void MergeMatches(BackwardMatch* dst,
-    BackwardMatch* src1, size_t len1, BackwardMatch* src2, size_t len2) {
+static BROTLI_INLINE void MergeMatches(BackwardMatch* BROTLI_RESTRICT dst,
+    const BackwardMatch* BROTLI_RESTRICT src1, size_t len1,
+    const BackwardMatch* BROTLI_RESTRICT src2, size_t len2) {
   while (len1 > 0 && len2 > 0) {
     size_t l1 = BackwardMatchLength(src1);
     size_t l2 = BackwardMatchLength(src2);
@@ -698,6 +812,26 @@ static void MergeMatches(BackwardMatch* dst,
   }
   while (len1-- > 0) *dst++ = *src1++;
   while (len2-- > 0) *dst++ = *src2++;
+}
+
+static BROTLI_INLINE void PrefetchH10At(
+    const H10* BROTLI_RESTRICT h10, const uint8_t* BROTLI_RESTRICT ringbuffer,
+    const size_t ringbuffer_mask, const size_t pos,
+    const BROTLI_BOOL has_next) {
+  const uint32_t key_cur =
+      (BROTLI_UNALIGNED_LOAD32LE(&ringbuffer[pos & ringbuffer_mask]) *
+       kHashMul32) >> (32 - 17);
+  const uint32_t root_pos = h10->buckets_[key_cur];
+  PREFETCH_L1(&h10->forest_[2u * (pos & h10->window_mask_)]);
+  if (root_pos != h10->invalid_pos_) {
+    PREFETCH_L1(&h10->forest_[2u * ((size_t)root_pos & h10->window_mask_)]);
+  }
+  if (has_next) {
+    const uint32_t key_next =
+        (BROTLI_UNALIGNED_LOAD32LE(&ringbuffer[(pos + 1u) & ringbuffer_mask]) *
+         kHashMul32) >> (32 - 17);
+    PREFETCH_L1(&h10->buckets_[key_next]);
+  }
 }
 
 /* REQUIRES: nodes != NULL and len(nodes) >= num_bytes + 1 */
@@ -716,8 +850,13 @@ size_t BrotliZopfliComputeShortestPath(MemoryManager* m, size_t num_bytes,
   size_t i;
   const CompoundDictionary* addon = &params->dictionary.compound;
   size_t gap = addon->total_size;
+  const BROTLI_BOOL has_compound_dict = TO_BROTLI_BOOL(addon->num_chunks != 0);
+  const BROTLI_BOOL context_based = params->dictionary.contextual.context_based;
+  const BrotliEncoderDictionary* default_dict =
+      params->dictionary.contextual.dict[0];
+  H10* BROTLI_RESTRICT h10 = &hasher->privat._H10;
   size_t lz_matches_offset =
-      (addon->num_chunks != 0) ? (MAX_NUM_MATCHES_H10 + 128) : 0;
+      has_compound_dict ? (MAX_NUM_MATCHES_H10 + 128) : 0;
   ZopfliCostModel* model = BROTLI_ALLOC(m, ZopfliCostModel, 1);
   if (BROTLI_IS_OOM(m) || BROTLI_IS_NULL(model) || BROTLI_IS_NULL(matches)) {
     return 0;
@@ -734,22 +873,25 @@ size_t BrotliZopfliComputeShortestPath(MemoryManager* m, size_t num_bytes,
     const size_t max_distance = BROTLI_MIN(size_t, pos, max_backward_limit);
     const size_t dictionary_start = BROTLI_MIN(size_t,
         pos + stream_offset, max_backward_limit);
+    const BrotliEncoderDictionary* dict = default_dict;
     size_t skip;
     size_t num_matches;
-    int dict_id = 0;
-    if (params->dictionary.contextual.context_based) {
+    PrefetchH10At(
+        h10, ringbuffer, ringbuffer_mask, pos,
+        TO_BROTLI_BOOL(i + HashTypeLengthH10() < num_bytes));
+    if (BROTLI_PREDICT_FALSE(context_based)) {
       uint8_t p1 = pos >= 1 ?
           ringbuffer[(size_t)(pos - 1) & ringbuffer_mask] : 0;
       uint8_t p2 = pos >= 2 ?
           ringbuffer[(size_t)(pos - 2) & ringbuffer_mask] : 0;
-      dict_id = params->dictionary.contextual.context_map[
+      int dict_id = params->dictionary.contextual.context_map[
           BROTLI_CONTEXT(p1, p2, literal_context_lut)];
+      dict = params->dictionary.contextual.dict[dict_id];
     }
-    num_matches = FindAllMatchesH10(&hasher->privat._H10,
-        params->dictionary.contextual.dict[dict_id],
+    num_matches = FindAllMatchesH10(h10, dict,
         ringbuffer, ringbuffer_mask, pos, num_bytes - i, max_distance,
         dictionary_start + gap, params, &matches[lz_matches_offset]);
-    if (addon->num_chunks != 0) {
+    if (BROTLI_PREDICT_FALSE(has_compound_dict)) {
       size_t cd_matches = LookupAllCompoundDictionaryMatches(addon,
           ringbuffer, ringbuffer_mask, pos, 3, num_bytes - i,
           dictionary_start, params->dist.max_distance,
@@ -772,15 +914,17 @@ size_t BrotliZopfliComputeShortestPath(MemoryManager* m, size_t num_bytes,
     }
     if (skip > 1) {
       /* Add the tail of the copy to the hasher. */
-      StoreRangeH10(&hasher->privat._H10,
+      StoreRangeH10(h10,
           ringbuffer, ringbuffer_mask, pos + 1, BROTLI_MIN(
           size_t, pos + skip, store_end));
       skip--;
       while (skip) {
         i++;
         if (i + HashTypeLengthH10() - 1 >= num_bytes) break;
-        EvaluateNode(position + stream_offset, i, max_backward_limit, gap,
-            dist_cache, model, &queue, nodes);
+        if (nodes[i].u.cost <= ZopfliCostModelGetLiteralCosts(model, 0, i)) {
+          EvaluateNode(position + stream_offset, i, max_backward_limit, gap,
+              dist_cache, model, &queue, nodes);
+        }
         skip--;
       }
     }
@@ -830,8 +974,13 @@ void BrotliCreateHqZopfliBackwardReferences(MemoryManager* m, size_t num_bytes,
   BackwardMatch* matches = BROTLI_ALLOC(m, BackwardMatch, matches_size);
   const CompoundDictionary* addon = &params->dictionary.compound;
   size_t gap = addon->total_size;
+  const BROTLI_BOOL has_compound_dict = TO_BROTLI_BOOL(addon->num_chunks != 0);
+  const BROTLI_BOOL context_based = params->dictionary.contextual.context_based;
+  const BrotliEncoderDictionary* default_dict =
+      params->dictionary.contextual.dict[0];
+  H10* BROTLI_RESTRICT h10 = &hasher->privat._H10;
   size_t shadow_matches =
-      (addon->num_chunks != 0) ? (MAX_NUM_MATCHES_H10 + 128) : 0;
+      has_compound_dict ? (MAX_NUM_MATCHES_H10 + 128) : 0;
   if (BROTLI_IS_OOM(m) || BROTLI_IS_NULL(model) ||
       BROTLI_IS_NULL(num_matches) || BROTLI_IS_NULL(matches)) {
     return;
@@ -842,28 +991,31 @@ void BrotliCreateHqZopfliBackwardReferences(MemoryManager* m, size_t num_bytes,
     size_t dictionary_start = BROTLI_MIN(size_t,
         pos + stream_offset, max_backward_limit);
     size_t max_length = num_bytes - i;
+    const BrotliEncoderDictionary* dict = default_dict;
     size_t num_found_matches;
     size_t cur_match_end;
     size_t j;
-    int dict_id = 0;
-    if (params->dictionary.contextual.context_based) {
+    PrefetchH10At(
+        h10, ringbuffer, ringbuffer_mask, pos,
+        TO_BROTLI_BOOL(i + HashTypeLengthH10() < num_bytes));
+    if (BROTLI_PREDICT_FALSE(context_based)) {
       uint8_t p1 = pos >= 1 ?
           ringbuffer[(size_t)(pos - 1) & ringbuffer_mask] : 0;
       uint8_t p2 = pos >= 2 ?
           ringbuffer[(size_t)(pos - 2) & ringbuffer_mask] : 0;
-      dict_id = params->dictionary.contextual.context_map[
+      int dict_id = params->dictionary.contextual.context_map[
           BROTLI_CONTEXT(p1, p2, literal_context_lut)];
+      dict = params->dictionary.contextual.dict[dict_id];
     }
     /* Ensure that we have enough free slots. */
     BROTLI_ENSURE_CAPACITY(m, BackwardMatch, matches, matches_size,
         cur_match_pos + MAX_NUM_MATCHES_H10 + shadow_matches);
     if (BROTLI_IS_OOM(m)) return;
-    num_found_matches = FindAllMatchesH10(&hasher->privat._H10,
-        params->dictionary.contextual.dict[dict_id],
+    num_found_matches = FindAllMatchesH10(h10, dict,
         ringbuffer, ringbuffer_mask, pos, max_length,
         max_distance, dictionary_start + gap, params,
         &matches[cur_match_pos + shadow_matches]);
-    if (addon->num_chunks != 0) {
+    if (BROTLI_PREDICT_FALSE(has_compound_dict)) {
       size_t cd_matches = LookupAllCompoundDictionaryMatches(addon,
           ringbuffer, ringbuffer_mask, pos, 3, max_length,
           dictionary_start, params->dist.max_distance,
@@ -886,7 +1038,7 @@ void BrotliCreateHqZopfliBackwardReferences(MemoryManager* m, size_t num_bytes,
         matches[cur_match_pos++] = matches[cur_match_end - 1];
         num_matches[i] = 1;
         /* Add the tail of the copy to the hasher. */
-        StoreRangeH10(&hasher->privat._H10,
+        StoreRangeH10(h10,
                       ringbuffer, ringbuffer_mask, pos + 1,
                       BROTLI_MIN(size_t, pos + match_len, store_end));
         memset(&num_matches[i + 1], 0, skip * sizeof(num_matches[0]));
@@ -930,6 +1082,9 @@ void BrotliCreateHqZopfliBackwardReferences(MemoryManager* m, size_t num_bytes,
   BROTLI_FREE(m, matches);
   BROTLI_FREE(m, num_matches);
 }
+
+#undef BROTLI_HQ_DIST_CACHE_OFFSET_PACKED
+#undef BROTLI_HQ_DIST_CACHE_INDEX_PACKED
 
 #if defined(__cplusplus) || defined(c_plusplus)
 }  /* extern "C" */
