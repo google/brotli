@@ -49,16 +49,14 @@ uint8_t kCodeLengthCodeOrder[BROTLI_CODE_LENGTH_CODES] = {
   1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 };
 
-/* Static prefix code for the complex code length code lengths. */
-static const BROTLI_MODEL("small")
-uint8_t kCodeLengthPrefixLength[16] = {
-  2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4,
-};
-
-static const BROTLI_MODEL("small")
-uint8_t kCodeLengthPrefixValue[16] = {
-  0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5,
-};
+/* Static prefix code for the complex code length code lengths (packed into
+   64-bit nibble constants to save 32 B of .rodata). */
+#define BROTLI_CL_PREFIX_LEN(ix) \
+  ((brotli_reg_t)(((((uint64_t)0x42223222u << 32) | 0x42223222u) >> \
+      (((ix) & 15u) << 2)) & 0xFu))
+#define BROTLI_CL_PREFIX_VAL(ix) \
+  ((brotli_reg_t)(((((uint64_t)0x53402340u << 32) | 0x13402340u) >> \
+      (((ix) & 15u) << 2)) & 0xFu))
 
 BROTLI_BOOL BrotliDecoderSetParameter(
     BrotliDecoderState* state, BrotliDecoderParameter p, uint32_t value) {
@@ -407,7 +405,8 @@ static BROTLI_NOINLINE BROTLI_BOOL SafeDecodeSymbol(
   }
 
   /* Speculatively drop HUFFMAN_TABLE_BITS. */
-  val = (val & BitMask(BROTLI_HC_FAST_LOAD_BITS(table))) >> HUFFMAN_TABLE_BITS;
+  val = (val & kBrotliBitMask[BROTLI_HC_FAST_LOAD_BITS(table)]) >>
+      HUFFMAN_TABLE_BITS;
   available_bits -= HUFFMAN_TABLE_BITS;
   BROTLI_HC_ADJUST_TABLE_INDEX(table, BROTLI_HC_FAST_LOAD_VALUE(table) + val);
   if (available_bits < BROTLI_HC_FAST_LOAD_BITS(table)) {
@@ -659,6 +658,47 @@ static BrotliDecoderErrorCode ReadSymbolCodeLengths(
   if (!BrotliWarmupBitReader(br)) {
     return BROTLI_DECODER_NEEDS_MORE_INPUT;
   }
+#if (BROTLI_64_BITS) && (BROTLI_UNALIGNED_READ_FAST) && (BROTLI_LITTLE_ENDIAN)
+  if (!BrotliCheckInputAmount(br)) {
+    return BROTLI_DECODER_NEEDS_MORE_INPUT;
+  }
+  BrotliBitReaderNormalize(br);
+  while (symbol < alphabet_size && space > 0) {
+    const HuffmanCode* p = h->table;
+    brotli_reg_t code_len;
+    BROTLI_HC_MARK_TABLE_FOR_FAST_LOAD(p);
+    if (BrotliGetAvailableBits(br) < 8u) {
+      if (!BrotliCheckInputAmount(br)) {
+        BrotliBitReaderNormalize(br);
+        h->symbol = symbol;
+        h->repeat = repeat;
+        h->prev_code_len = prev_code_len;
+        h->repeat_code_len = repeat_code_len;
+        h->space = space;
+        return BROTLI_DECODER_NEEDS_MORE_INPUT;
+      }
+      BrotliFillBitWindow56(br);
+    }
+    BROTLI_HC_ADJUST_TABLE_INDEX(p, BrotliGetBitsUnmasked(br) &
+        BitMask(BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH));
+    BrotliDropBits(br, BROTLI_HC_FAST_LOAD_BITS(p));  /* Use 1..5 bits. */
+    code_len = BROTLI_HC_FAST_LOAD_VALUE(p);  /* code_len == 0..17 */
+    if (code_len < BROTLI_REPEAT_PREVIOUS_CODE_LENGTH) {
+      ProcessSingleCodeLength(code_len, &symbol, &repeat, &space,
+          &prev_code_len, symbol_lists, code_length_histo, next_symbol);
+    } else {  /* code_len == 16..17, extra_bits == 2..3 */
+      brotli_reg_t extra_bits =
+          (code_len == BROTLI_REPEAT_PREVIOUS_CODE_LENGTH) ? 2u : 3u;
+      brotli_reg_t repeat_delta =
+          BrotliGetBitsUnmasked(br) & BitMask(extra_bits);
+      BrotliDropBits(br, extra_bits);
+      ProcessRepeatedCodeLength(code_len, repeat_delta, alphabet_size,
+          &symbol, &repeat, &space, &prev_code_len, &repeat_code_len,
+          symbol_lists, code_length_histo, next_symbol);
+    }
+  }
+  BrotliBitReaderNormalize(br);
+#else
   while (symbol < alphabet_size && space > 0) {
     const HuffmanCode* p = h->table;
     brotli_reg_t code_len;
@@ -690,6 +730,7 @@ static BrotliDecoderErrorCode ReadSymbolCodeLengths(
           symbol_lists, code_length_histo, next_symbol);
     }
   }
+#endif
   h->space = space;
   return BROTLI_DECODER_SUCCESS;
 }
@@ -760,7 +801,7 @@ static BrotliDecoderErrorCode ReadCodeLengthCodeLengths(BrotliDecoderState* s) {
       } else {
         ix = 0;
       }
-      if (kCodeLengthPrefixLength[ix] > available_bits) {
+      if (BROTLI_CL_PREFIX_LEN(ix) > available_bits) {
         h->sub_loop_counter = i;
         h->repeat = num_codes;
         h->space = space;
@@ -768,8 +809,8 @@ static BrotliDecoderErrorCode ReadCodeLengthCodeLengths(BrotliDecoderState* s) {
         return BROTLI_DECODER_NEEDS_MORE_INPUT;
       }
     }
-    v = kCodeLengthPrefixValue[ix];
-    BrotliDropBits(br, kCodeLengthPrefixLength[ix]);
+    v = BROTLI_CL_PREFIX_VAL(ix);
+    BrotliDropBits(br, BROTLI_CL_PREFIX_LEN(ix));
     h->code_length_code_lengths[code_len_idx] = (uint8_t)v;
     BROTLI_LOG_ARRAY_INDEX(h->code_length_code_lengths, code_len_idx);
     if (v != 0) {
@@ -1576,8 +1617,8 @@ static void EnsureCompoundDictionaryInitialized(BrotliDecoderState* state) {
    * block_map[X >> block_bits] is in [0..num_chunks). */
 }
 
-static BROTLI_BOOL InitializeCompoundDictionaryCopy(BrotliDecoderState* s,
-    uint32_t address, uint32_t length) {
+static BROTLI_NOINLINE BROTLI_BOOL InitializeCompoundDictionaryCopy(
+    BrotliDecoderState* s, uint32_t address, uint32_t length) {
   BrotliDecoderCompoundDictionary* addon = s->compound_dictionary;
   size_t index;
   BROTLI_DCHECK(addon->total_size > 0u);
@@ -1604,7 +1645,8 @@ static uint32_t GetCompoundDictionarySize(BrotliDecoderState* s) {
   return s->compound_dictionary ? s->compound_dictionary->total_size : 0u;
 }
 
-static int CopyFromCompoundDictionary(BrotliDecoderState* s, int pos) {
+static BROTLI_INLINE int CopyFromCompoundDictionary(
+    BrotliDecoderState* s, int pos) {
   BrotliDecoderCompoundDictionary* addon = s->compound_dictionary;
   int orig_pos = pos;
   while (addon->br_length != addon->br_copied) {
@@ -1868,7 +1910,8 @@ static BROTLI_INLINE BROTLI_BOOL ReadDistanceInternal(
   brotli_reg_t code;
   brotli_reg_t bits;
   BrotliBitReaderState memento;
-  HuffmanCode* distance_tree = s->distance_hgroup.htrees[s->dist_htree_index];
+  HuffmanCode* distance_tree =
+      s->distance_hgroup.htrees[s->dist_context_map_slice[s->distance_context]];
   if (!safe) {
     code = ReadSymbol(distance_tree, br);
   } else {
@@ -1879,9 +1922,11 @@ static BROTLI_INLINE BROTLI_BOOL ReadDistanceInternal(
   }
   --s->block_length[2];
   /* Convert the distance code to the actual distance by possibly
-     looking up past distances from the s->dist_rb. */
-  s->distance_context = 0;
+     looking up past distances from the s->dist_rb.
+     Note: do not clear s->distance_context until SafeReadBits32 succeeds,
+     so a streaming retry still selects the original distance Huffman tree. */
   if ((code & ~0xFu) == 0) {
+    s->distance_context = 0;
     s->distance_code = (int)code;
     TakeDistanceFromRingBuffer(s);
     return BROTLI_TRUE;
@@ -1895,6 +1940,7 @@ static BROTLI_INLINE BROTLI_BOOL ReadDistanceInternal(
       return BROTLI_FALSE;
     }
   }
+  s->distance_context = 0;
   s->distance_code =
       (int)(b->dist_offset[code] + (bits << s->distance_postfix_bits));
   return BROTLI_TRUE;
@@ -1928,7 +1974,6 @@ static BROTLI_INLINE BROTLI_BOOL ReadCommandInternal(
   v = kCmdLut[cmd_code];
   s->distance_code = v.distance_code;
   s->distance_context = v.context;
-  s->dist_htree_index = s->dist_context_map_slice[s->distance_context];
   *insert_length = v.insert_len_offset;
   if (!safe) {
     if (BROTLI_PREDICT_FALSE(v.insert_len_extra_bits != 0)) {
@@ -2217,7 +2262,9 @@ CommandPostDecodeLiterals:
       pos += CopyFromCompoundDictionary(s, pos);
       if (pos >= s->ringbuffer_size) {
         s->state = BROTLI_STATE_COMMAND_POST_WRITE_1;
-        goto saveStateAndReturn;
+        s->pos = pos;
+        s->loop_counter = i;
+        return BROTLI_DECODER_SUCCESS;
       }
       /* In else branch we have:
        * `s->distance_code - s->max_distance - 1 >= compound_dictionary_size`;
@@ -2305,7 +2352,9 @@ CommandPostDecodeLiterals:
         s->meta_block_remaining_len -= len;
         if (pos >= s->ringbuffer_size) {
           s->state = BROTLI_STATE_COMMAND_POST_WRITE_1;
-          goto saveStateAndReturn;
+          s->pos = pos;
+          s->loop_counter = i;
+          return BROTLI_DECODER_SUCCESS;
         }
       } else {
         BROTLI_LOG(("Invalid backward reference. pos: %d distance: %d "
@@ -2393,9 +2442,749 @@ saveStateAndReturn:
 
 #undef BROTLI_SAFE
 
+#if (BROTLI_64_BITS) && (BROTLI_UNALIGNED_READ_FAST) && (BROTLI_LITTLE_ENDIAN)
+static BROTLI_INLINE brotli_reg_t FastDecodeSymbol(
+    const HuffmanCode* table, brotli_reg_t* val_ptr,
+    brotli_reg_t* bit_pos_ptr) {
+  brotli_reg_t bits = *val_ptr;
+  brotli_reg_t idx = bits & HUFFMAN_TABLE_MASK;
+  brotli_reg_t nbits = table[idx].bits;
+  brotli_reg_t val = table[idx].value;
+  if (BROTLI_PREDICT_FALSE(nbits > HUFFMAN_TABLE_BITS)) {
+    idx += val + ((bits & BitMask(nbits)) >> HUFFMAN_TABLE_BITS);
+    nbits = HUFFMAN_TABLE_BITS + table[idx].bits;
+    val = table[idx].value;
+  }
+  *bit_pos_ptr -= nbits;
+  *val_ptr = bits >> nbits;
+  return val;
+}
+
+static BROTLI_INLINE void FastRefill56(
+    brotli_reg_t* val_ptr, brotli_reg_t* bit_pos_ptr,
+    const uint8_t** next_in_ptr) {
+  brotli_reg_t bit_pos = *bit_pos_ptr;
+  const uint8_t* next_in = *next_in_ptr;
+  BROTLI_DCHECK(bit_pos < 64);
+  *val_ptr |= BROTLI_UNALIGNED_LOAD64LE(next_in) << bit_pos;
+  *next_in_ptr = next_in + 7 - (bit_pos >> 3);
+  *bit_pos_ptr = bit_pos | 56u;
+}
+
+/* Precondition: 8 <= *bit_pos_ptr < 64 and *next_in_ptr < guard_in.
+   Indexes the first-level 8-bit Huffman table using the low 8 bits already
+   present in *val_ptr in parallel with the 64-bit unaligned refill load and
+   variable shift. */
+static BROTLI_INLINE brotli_reg_t FastRefillAndDecodeSymbol(
+    const HuffmanCode* table, brotli_reg_t* val_ptr,
+    brotli_reg_t* bit_pos_ptr, const uint8_t** next_in_ptr) {
+  brotli_reg_t old_val = *val_ptr;
+  brotli_reg_t bit_pos = *bit_pos_ptr;
+  const uint8_t* next_in = *next_in_ptr;
+  brotli_reg_t idx = old_val & HUFFMAN_TABLE_MASK;
+  brotli_reg_t nbits = table[idx].bits;
+  brotli_reg_t val = table[idx].value;
+  brotli_reg_t bits;
+  BROTLI_DCHECK(bit_pos >= 8 && bit_pos < 64);
+  bits = old_val | (BROTLI_UNALIGNED_LOAD64LE(next_in) << bit_pos);
+  *next_in_ptr = next_in + 7 - (bit_pos >> 3);
+  bit_pos |= 56u;
+  if (BROTLI_PREDICT_FALSE(nbits > HUFFMAN_TABLE_BITS)) {
+    idx += val + ((bits & BitMask(nbits)) >> HUFFMAN_TABLE_BITS);
+    nbits = HUFFMAN_TABLE_BITS + table[idx].bits;
+    val = table[idx].value;
+  }
+  *bit_pos_ptr = bit_pos - nbits;
+  *val_ptr = bits >> nbits;
+  return val;
+}
+
+static BROTLI_INLINE void ReadCommandFastLocal(
+    const HuffmanCode* cmd_table, brotli_reg_t* val_ptr,
+    brotli_reg_t* bit_pos_ptr, const uint8_t** next_in_ptr,
+    int* insert_length, int* copy_length, int* dist_code, int* dist_ctx) {
+  brotli_reg_t cmd_code =
+      FastRefillAndDecodeSymbol(cmd_table, val_ptr, bit_pos_ptr, next_in_ptr);
+  CmdLutElement v = kCmdLut[cmd_code];
+  brotli_reg_t ins_bits = v.insert_len_extra_bits;
+  brotli_reg_t copy_bits = v.copy_len_extra_bits;
+  brotli_reg_t total_extra = ins_bits + copy_bits;
+  brotli_reg_t val;
+  brotli_reg_t insert_len_extra;
+  brotli_reg_t copy_len_extra;
+  *dist_code = v.distance_code;
+  *dist_ctx = v.context;
+  /* After a 56-bit refill and <=15-bit cmd_code, bit_pos >= 41. Refill when
+     total_extra > 33 so at least 8 bits remain for the next pre-refill lookup. */
+  if (BROTLI_PREDICT_FALSE(total_extra > 33u)) {
+    FastRefill56(val_ptr, bit_pos_ptr, next_in_ptr);
+  }
+  val = *val_ptr;
+  insert_len_extra = val & BitMask(ins_bits);
+  val >>= ins_bits;
+  copy_len_extra = val & BitMask(copy_bits);
+  *val_ptr = val >> copy_bits;
+  *bit_pos_ptr -= total_extra;
+  *insert_length = (int)v.insert_len_offset + (int)insert_len_extra;
+  *copy_length = (int)v.copy_len_offset + (int)copy_len_extra;
+}
+
+static BROTLI_INLINE void TakeDistanceFromRingBufferLocal(
+    BrotliDecoderState* s, int* dist_code_ptr, int* dist_ctx_ptr) {
+  int dc = *dist_code_ptr;
+  int offset = dc - 3;
+  if (dc <= 3) {
+    int ctx = 1 >> dc;
+    *dist_ctx_ptr = ctx;
+    *dist_code_ptr = s->dist_rb[(s->dist_rb_idx - offset) & 3];
+    s->dist_rb_idx -= ctx;
+  } else {
+    int index_delta = 3;
+    int delta;
+    int base = dc - 10;
+    if (dc < 10) {
+      base = dc - 4;
+    } else {
+      index_delta = 2;
+    }
+    delta = ((0x605142 >> (4 * base)) & 0xF) - 3;
+    dc = s->dist_rb[(s->dist_rb_idx + index_delta) & 0x3] + delta;
+    if (BROTLI_PREDICT_FALSE(dc <= 0)) {
+      dc = 0x7FFFFFFF;
+    }
+    *dist_code_ptr = dc;
+  }
+}
+
+static BROTLI_INLINE void ReadDistanceFastLocal(
+    BrotliDecoderState* s, brotli_reg_t* val_ptr, brotli_reg_t* bit_pos_ptr,
+    const uint8_t** next_in_ptr, int* dist_ctx_ptr, int* dist_code_ptr) {
+  const BrotliMetablockBodyArena* b = &s->arena.body;
+  brotli_reg_t code;
+  brotli_reg_t bits;
+  brotli_reg_t nbits;
+  const HuffmanCode* distance_tree =
+      s->distance_hgroup.htrees[s->dist_context_map_slice[*dist_ctx_ptr]];
+  /* One 56-bit refill covers max 15 (symbol) + 30 (large-window extra) = 45b,
+     leaving >= 11 bits in the accumulator. */
+  code = FastRefillAndDecodeSymbol(
+      distance_tree, val_ptr, bit_pos_ptr, next_in_ptr);
+  --s->block_length[2];
+  *dist_ctx_ptr = 0;
+  if ((code & ~((brotli_reg_t)0xFu)) == 0) {
+    *dist_code_ptr = (int)code;
+    TakeDistanceFromRingBufferLocal(s, dist_code_ptr, dist_ctx_ptr);
+    return;
+  }
+  nbits = b->dist_extra_bits[code];
+  bits = *val_ptr & BitMask(nbits);
+  *val_ptr >>= nbits;
+  *bit_pos_ptr -= nbits;
+  *dist_code_ptr =
+      (int)(b->dist_offset[code] + (bits << s->distance_postfix_bits));
+}
+#endif
+
+static BROTLI_NOINLINE BrotliDecoderErrorCode SafeProcessCommands(
+    BrotliDecoderState* s);
+
 static BROTLI_NOINLINE BrotliDecoderErrorCode ProcessCommands(
     BrotliDecoderState* s) {
+#if (BROTLI_64_BITS) && (BROTLI_UNALIGNED_READ_FAST) && (BROTLI_LITTLE_ENDIAN)
+  int pos;
+  int i;
+  BrotliDecoderErrorCode result = BROTLI_DECODER_SUCCESS;
+  brotli_reg_t br_val;
+  brotli_reg_t br_bit_pos;
+  const uint8_t* br_next_in;
+
+  if (!BrotliCheckInputAmount(&s->br)) {
+    return BROTLI_DECODER_NEEDS_MORE_INPUT;
+  }
+  BROTLI_UNUSED(BrotliWarmupBitReader(&s->br));
+  if (BROTLI_PREDICT_FALSE(s->br.bit_pos_ >= 64u)) {
+    return SafeProcessCommands(s);
+  }
+  BrotliBitReaderNormalize(&s->br);
+  pos = s->pos;
+  i = s->loop_counter;
+  br_val = s->br.val_;
+  br_bit_pos = s->br.bit_pos_;
+  br_next_in = s->br.next_in;
+  FastRefill56(&br_val, &br_bit_pos, &br_next_in);
+
+  if (s->state == BROTLI_STATE_COMMAND_BEGIN) {
+    goto CommandBegin;
+  } else if (s->state == BROTLI_STATE_COMMAND_INNER) {
+    goto CommandInner;
+  } else if (s->state == BROTLI_STATE_COMMAND_POST_DECODE_LITERALS) {
+    goto CommandPostDecodeLiterals;
+  } else if (s->state == BROTLI_STATE_COMMAND_POST_WRAP_COPY) {
+    goto CommandPostWrapCopy;
+  } else {
+    s->br.val_ = br_val & BitMask(br_bit_pos);
+    s->br.bit_pos_ = br_bit_pos;
+    s->br.next_in = br_next_in;
+    return BROTLI_FAILURE(BROTLI_DECODER_ERROR_UNREACHABLE);  /* COV_NF_LINE */
+  }
+
+CommandBegin:
+  while (BROTLI_PREDICT_TRUE(
+      br_next_in < s->br.guard_in && s->block_length[1] != 0)) {
+    int dist_code;
+    int dist_ctx;
+    int copy_len;
+
+    --s->block_length[1];
+    ReadCommandFastLocal(s->htree_command, &br_val, &br_bit_pos, &br_next_in,
+        &i, &copy_len, &dist_code, &dist_ctx);
+    BROTLI_LOG(("[ProcessCommands] pos = %d insert = %d copy = %d\n",
+                pos, i, copy_len));
+    if (i != 0) {
+      int avail_steps = i;
+      int rb_avail = s->ringbuffer_size - pos;
+      ptrdiff_t in_avail = s->br.guard_in - br_next_in;
+      s->distance_code = dist_code;
+      s->distance_context = dist_ctx;
+      s->copy_length = copy_len;
+      s->meta_block_remaining_len -= i;
+      if ((brotli_reg_t)avail_steps > s->block_length[0]) {
+        avail_steps = (int)s->block_length[0];
+      }
+      if (avail_steps > rb_avail) {
+        avail_steps = rb_avail;
+      }
+      if (BROTLI_PREDICT_FALSE(in_avail < (((ptrdiff_t)avail_steps << 1) + 8))) {
+        avail_steps = (in_avail > 8) ? (int)((in_avail - 8) >> 1) : 0;
+      }
+      if (avail_steps > 0) {
+        uint8_t* BROTLI_RESTRICT rb = s->ringbuffer;
+        uint8_t* dst = rb + pos;
+        uint8_t* const dst_end = dst + avail_steps;
+        s->block_length[0] -= (brotli_reg_t)avail_steps;
+        i -= avail_steps;
+        if (s->trivial_literal_context) {
+          const HuffmanCode* const lit_table = s->literal_htree;
+          pos += avail_steps;
+          while (dst_end - dst >= 4) {
+            dst[0] = (uint8_t)FastRefillAndDecodeSymbol(
+                lit_table, &br_val, &br_bit_pos, &br_next_in);
+            dst[1] = (uint8_t)FastDecodeSymbol(lit_table, &br_val, &br_bit_pos);
+            dst[2] = (uint8_t)FastDecodeSymbol(lit_table, &br_val, &br_bit_pos);
+            if (BROTLI_PREDICT_FALSE(br_bit_pos < 23u)) {
+              FastRefill56(&br_val, &br_bit_pos, &br_next_in);
+            }
+            dst[3] = (uint8_t)FastDecodeSymbol(lit_table, &br_val, &br_bit_pos);
+            dst += 4;
+          }
+          if (dst < dst_end) {
+            dst[0] = (uint8_t)FastRefillAndDecodeSymbol(
+                lit_table, &br_val, &br_bit_pos, &br_next_in);
+            if (dst + 1 < dst_end) {
+              dst[1] =
+                  (uint8_t)FastDecodeSymbol(lit_table, &br_val, &br_bit_pos);
+              if (dst + 2 < dst_end) {
+                dst[2] =
+                    (uint8_t)FastDecodeSymbol(lit_table, &br_val, &br_bit_pos);
+              }
+            }
+          }
+        } else {
+          const uint8_t* const lut = s->context_lookup;
+          const uint8_t* const cmap = s->context_map_slice;
+          HuffmanCode* const* const htrees = s->literal_hgroup.htrees;
+          uint8_t p1 = rb[(pos - 1) & s->ringbuffer_mask];
+          uint8_t p2 = rb[(pos - 2) & s->ringbuffer_mask];
+          pos += avail_steps;
+          while (dst_end - dst >= 3) {
+            uint8_t c = (uint8_t)(lut[p1] | lut[256 + p2]);
+            /* One 56-bit refill covers 3 context literals (max 45 <= 56b). */
+            p2 = p1;
+            p1 = (uint8_t)FastRefillAndDecodeSymbol(
+                htrees[cmap[c]], &br_val, &br_bit_pos, &br_next_in);
+            dst[0] = p1;
+            c = (uint8_t)(lut[p1] | lut[256 + p2]);
+            p2 = p1;
+            p1 = (uint8_t)FastDecodeSymbol(
+                htrees[cmap[c]], &br_val, &br_bit_pos);
+            dst[1] = p1;
+            c = (uint8_t)(lut[p1] | lut[256 + p2]);
+            p2 = p1;
+            p1 = (uint8_t)FastDecodeSymbol(
+                htrees[cmap[c]], &br_val, &br_bit_pos);
+            dst[2] = p1;
+            dst += 3;
+          }
+          if (dst < dst_end) {
+            uint8_t c = (uint8_t)(lut[p1] | lut[256 + p2]);
+            p2 = p1;
+            p1 = (uint8_t)FastRefillAndDecodeSymbol(
+                htrees[cmap[c]], &br_val, &br_bit_pos, &br_next_in);
+            dst[0] = p1;
+            if (dst + 1 < dst_end) {
+              c = (uint8_t)(lut[p1] | lut[256 + p2]);
+              dst[1] = (uint8_t)FastDecodeSymbol(
+                  htrees[cmap[c]], &br_val, &br_bit_pos);
+            }
+          }
+        }
+      }
+      if (BROTLI_PREDICT_FALSE(i != 0 || pos == s->ringbuffer_size)) {
+        if (pos == s->ringbuffer_size) {
+          s->state = BROTLI_STATE_COMMAND_INNER_WRITE;
+          goto saveStateAndReturn;
+        }
+        goto CommandInner;
+      }
+      if (BROTLI_PREDICT_FALSE(s->meta_block_remaining_len <= 0)) {
+        s->state = BROTLI_STATE_METABLOCK_DONE;
+        goto saveStateAndReturn;
+      }
+      dist_code = s->distance_code;
+      dist_ctx = s->distance_context;
+      copy_len = s->copy_length;
+    }
+
+    if (dist_code >= 0) {
+      dist_ctx = dist_code ? 0 : 1;
+      --s->dist_rb_idx;
+      dist_code = s->dist_rb[s->dist_rb_idx & 3];
+    } else {
+      if (BROTLI_PREDICT_FALSE(s->block_length[2] == 0)) {
+        s->distance_code = dist_code;
+        s->distance_context = dist_ctx;
+        s->copy_length = copy_len;
+        goto CommandPostDecodeLiterals;
+      }
+      ReadDistanceFastLocal(
+          s, &br_val, &br_bit_pos, &br_next_in, &dist_ctx, &dist_code);
+    }
+    BROTLI_LOG(("[ProcessCommands] pos = %d distance = %d\n", pos, dist_code));
+    if (BROTLI_PREDICT_FALSE(s->max_distance != s->max_backward_distance)) {
+      s->max_distance =
+          (pos < s->max_backward_distance) ? pos : s->max_backward_distance;
+    }
+    i = copy_len;
+    if (BROTLI_PREDICT_FALSE(dist_code > s->max_distance)) {
+      s->distance_code = dist_code;
+      s->distance_context = dist_ctx;
+      s->copy_length = copy_len;
+      goto CommandStaticDict;
+    }
+
+    {
+      uint8_t* BROTLI_RESTRICT rb = s->ringbuffer;
+      int rb_size = s->ringbuffer_size;
+      int dst_end = pos + i;
+      s->dist_rb[s->dist_rb_idx & 3] = dist_code;
+      ++s->dist_rb_idx;
+      s->meta_block_remaining_len -= i;
+      if (BROTLI_PREDICT_TRUE(pos >= dist_code && dst_end < rb_size)) {
+        uint8_t* copy_dst = rb + pos;
+        uint8_t* copy_src = copy_dst - dist_code;
+        pos = dst_end;
+        if (BROTLI_PREDICT_TRUE(dist_code >= 16 || i <= dist_code)) {
+          memmove16(copy_dst, copy_src);
+          if (i > 16) {
+            memmove16(copy_dst + 16, copy_src + 16);
+            if (BROTLI_PREDICT_FALSE(i > 32)) {
+              uint8_t* d = copy_dst + 32;
+              uint8_t* src = copy_src + 32;
+              uint8_t* end = copy_dst + i;
+              do {
+                memmove16(d, src);
+                d += 16;
+                src += 16;
+              } while (d < end);
+            }
+          }
+        } else if (dist_code == 1) {
+          uint64_t pattern = (uint64_t)copy_src[0] *
+              (((uint64_t)0x01010101u << 32) | 0x01010101u);
+          uint8_t* d = copy_dst;
+          uint8_t* end = copy_dst + i;
+          do {
+            BrotliUnalignedWrite64(d, pattern);
+            BrotliUnalignedWrite64(d + 8, pattern);
+            d += 16;
+          } while (d < end);
+        } else if (dist_code >= 8) {
+          uint64_t p0 = BrotliUnalignedRead64(copy_src);
+          uint64_t p1 = BrotliUnalignedRead64(copy_dst - 8);
+          uint8_t* d = copy_dst;
+          uint8_t* end = copy_dst + i;
+          do {
+            BrotliUnalignedWrite64(d, p0);
+            BrotliUnalignedWrite64(d + dist_code - 8, p1);
+            d += dist_code;
+          } while (d < end);
+        } else {
+          uint64_t p;
+          int stride = dist_code;
+          uint8_t* d = copy_dst;
+          uint8_t* end = copy_dst + i;
+          if (dist_code >= 4) {
+            uint64_t w0 = BrotliUnalignedRead32(copy_src);
+            uint64_t w1 = BrotliUnalignedRead32(copy_dst - 4);
+            p = w0 | (w1 << ((dist_code - 4) << 3)) | (w0 << (dist_code << 3));
+          } else if (dist_code == 2) {
+            p = (uint64_t)BrotliUnalignedRead16(copy_src) *
+                (((uint64_t)0x00010001u << 32) | 0x00010001u);
+            stride = 8;
+          } else {
+            p = ((uint64_t)BrotliUnalignedRead16(copy_src) |
+                 ((uint64_t)copy_src[2] << 16)) *
+                (((uint64_t)0x00010000u << 32) | 0x01000001u);
+            stride = 6;
+          }
+          do {
+            BrotliUnalignedWrite64(d, p);
+            BrotliUnalignedWrite64(d + stride, p);
+            d += stride << 1;
+          } while (d < end);
+        }
+      } else {
+        int src_start = (pos - dist_code) & s->ringbuffer_mask;
+        int src_end = src_start + i;
+        if (BROTLI_PREDICT_TRUE(
+                dst_end < rb_size && src_end < rb_size &&
+                dst_end <= src_start)) {
+          uint8_t* copy_dst = rb + pos;
+          uint8_t* copy_src = rb + src_start;
+          pos = dst_end;
+          memmove16(copy_dst, copy_src);
+          if (i > 16) {
+            memmove16(copy_dst + 16, copy_src + 16);
+            if (BROTLI_PREDICT_FALSE(i > 32)) {
+              uint8_t* d = copy_dst + 32;
+              uint8_t* src = copy_src + 32;
+              uint8_t* end = copy_dst + i;
+              do {
+                memmove16(d, src);
+                d += 16;
+                src += 16;
+              } while (d < end);
+            }
+          }
+        } else {
+          s->distance_code = dist_code;
+          goto CommandPostWrapCopy;
+        }
+      }
+      BROTLI_LOG_UINT(s->meta_block_remaining_len);
+      if (BROTLI_PREDICT_FALSE(s->meta_block_remaining_len <= 0)) {
+        s->state = BROTLI_STATE_METABLOCK_DONE;
+        goto saveStateAndReturn;
+      }
+    }
+  }
+
+  if (BROTLI_PREDICT_FALSE(br_next_in >= s->br.guard_in)) {
+    s->state = BROTLI_STATE_COMMAND_BEGIN;
+    result = BROTLI_DECODER_NEEDS_MORE_INPUT;
+    goto saveStateAndReturn;
+  }
+  {
+    BrotliDecoderErrorCode status;
+    s->br.val_ = br_val & BitMask(br_bit_pos);
+    s->br.bit_pos_ = br_bit_pos;
+    s->br.next_in = br_next_in;
+    status = DecodeCommandBlockSwitch(s);
+    br_val = s->br.val_;
+    br_bit_pos = s->br.bit_pos_;
+    br_next_in = s->br.next_in;
+    if (status != BROTLI_DECODER_SUCCESS) {
+      result = status;
+      goto saveStateAndReturn;
+    }
+    if (BROTLI_PREDICT_TRUE(br_next_in < s->br.guard_in)) {
+      FastRefill56(&br_val, &br_bit_pos, &br_next_in);
+    }
+    goto CommandBegin;
+  }
+
+CommandInner:
+  if (s->trivial_literal_context) {
+    while (i != 0) {
+      if (br_next_in >= s->br.guard_in) {
+        s->state = BROTLI_STATE_COMMAND_INNER;
+        result = BROTLI_DECODER_NEEDS_MORE_INPUT;
+        goto saveStateAndReturn;
+      }
+      if (BROTLI_PREDICT_FALSE(s->block_length[0] == 0)) {
+        goto NextLiteralBlock;
+      }
+      FastRefill56(&br_val, &br_bit_pos, &br_next_in);
+      s->ringbuffer[pos] =
+          (uint8_t)FastDecodeSymbol(s->literal_htree, &br_val, &br_bit_pos);
+      --s->block_length[0];
+      ++pos;
+      --i;
+      if (BROTLI_PREDICT_FALSE(pos == s->ringbuffer_size)) {
+        s->state = BROTLI_STATE_COMMAND_INNER_WRITE;
+        goto saveStateAndReturn;
+      }
+    }
+  } else {
+    while (i != 0) {
+      uint8_t p1;
+      uint8_t p2;
+      uint8_t context;
+      if (br_next_in >= s->br.guard_in) {
+        s->state = BROTLI_STATE_COMMAND_INNER;
+        result = BROTLI_DECODER_NEEDS_MORE_INPUT;
+        goto saveStateAndReturn;
+      }
+      if (BROTLI_PREDICT_FALSE(s->block_length[0] == 0)) {
+        goto NextLiteralBlock;
+      }
+      p1 = s->ringbuffer[(pos - 1) & s->ringbuffer_mask];
+      p2 = s->ringbuffer[(pos - 2) & s->ringbuffer_mask];
+      context = BROTLI_CONTEXT(p1, p2, s->context_lookup);
+      FastRefill56(&br_val, &br_bit_pos, &br_next_in);
+      s->ringbuffer[pos] = (uint8_t)FastDecodeSymbol(
+          s->literal_hgroup.htrees[s->context_map_slice[context]],
+          &br_val, &br_bit_pos);
+      --s->block_length[0];
+      ++pos;
+      --i;
+      if (BROTLI_PREDICT_FALSE(pos == s->ringbuffer_size)) {
+        s->state = BROTLI_STATE_COMMAND_INNER_WRITE;
+        goto saveStateAndReturn;
+      }
+    }
+  }
+  BROTLI_LOG_UINT(s->meta_block_remaining_len);
+  if (BROTLI_PREDICT_FALSE(s->meta_block_remaining_len <= 0)) {
+    s->state = BROTLI_STATE_METABLOCK_DONE;
+    goto saveStateAndReturn;
+  }
+
+CommandPostDecodeLiterals:
+  if (s->distance_code >= 0) {
+    s->distance_context = s->distance_code ? 0 : 1;
+    --s->dist_rb_idx;
+    s->distance_code = s->dist_rb[s->dist_rb_idx & 3];
+  } else {
+    if (BROTLI_PREDICT_FALSE(s->block_length[2] == 0)) {
+      BrotliDecoderErrorCode status;
+      s->br.val_ = br_val & BitMask(br_bit_pos);
+      s->br.bit_pos_ = br_bit_pos;
+      s->br.next_in = br_next_in;
+      status = DecodeDistanceBlockSwitch(s);
+      br_val = s->br.val_;
+      br_bit_pos = s->br.bit_pos_;
+      br_next_in = s->br.next_in;
+      if (status != BROTLI_DECODER_SUCCESS) {
+        result = status;
+        goto saveStateAndReturn;
+      }
+      if (BROTLI_PREDICT_TRUE(br_next_in < s->br.guard_in)) {
+        FastRefill56(&br_val, &br_bit_pos, &br_next_in);
+      }
+    }
+    if (br_next_in >= s->br.guard_in) {
+      s->state = BROTLI_STATE_COMMAND_POST_DECODE_LITERALS;
+      result = BROTLI_DECODER_NEEDS_MORE_INPUT;
+      goto saveStateAndReturn;
+    }
+    ReadDistanceFastLocal(s, &br_val, &br_bit_pos, &br_next_in,
+        &s->distance_context, &s->distance_code);
+  }
+  BROTLI_LOG(("[ProcessCommands] pos = %d distance = %d\n",
+              pos, s->distance_code));
+  if (BROTLI_PREDICT_FALSE(s->max_distance != s->max_backward_distance)) {
+    s->max_distance =
+        (pos < s->max_backward_distance) ? pos : s->max_backward_distance;
+  }
+  i = s->copy_length;
+  if (BROTLI_PREDICT_FALSE(s->distance_code > s->max_distance)) {
+CommandStaticDict:
+    {
+      uint32_t compound_dictionary_size = GetCompoundDictionarySize(s);
+      s->br.val_ = br_val & BitMask(br_bit_pos);
+      s->br.bit_pos_ = br_bit_pos;
+      s->br.next_in = br_next_in;
+      if (s->distance_code > BROTLI_MAX_ALLOWED_DISTANCE) {
+        BROTLI_LOG(("Invalid backward reference. pos: %d distance: %d "
+            "len: %d bytes left: %d\n",
+            pos, s->distance_code, i, s->meta_block_remaining_len));
+        return BROTLI_FAILURE(BROTLI_DECODER_ERROR_FORMAT_DISTANCE);
+      }
+      if ((uint32_t)(s->distance_code - s->max_distance) - 1u <
+          compound_dictionary_size) {
+        uint32_t address = compound_dictionary_size -
+                           (uint32_t)(s->distance_code - s->max_distance);
+        if (!InitializeCompoundDictionaryCopy(s, address, (uint32_t)i)) {
+          return BROTLI_FAILURE(BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY);
+        }
+        pos += CopyFromCompoundDictionary(s, pos);
+        if (pos >= s->ringbuffer_size) {
+          s->state = BROTLI_STATE_COMMAND_POST_WRITE_1;
+          s->pos = pos;
+          s->loop_counter = i;
+          return BROTLI_DECODER_SUCCESS;
+        }
+      } else if (i >= SHARED_BROTLI_MIN_DICTIONARY_WORD_LENGTH &&
+                 i <= SHARED_BROTLI_MAX_DICTIONARY_WORD_LENGTH) {
+        uint8_t p1 = s->ringbuffer[(pos - 1) & s->ringbuffer_mask];
+        uint8_t p2 = s->ringbuffer[(pos - 2) & s->ringbuffer_mask];
+        uint8_t dict_id = s->dictionary->context_based ?
+            s->dictionary->context_map[BROTLI_CONTEXT(p1, p2, s->context_lookup)]
+            : 0;
+        const BrotliDictionary* words = s->dictionary->words[dict_id];
+        const BrotliTransforms* transforms = s->dictionary->transforms[dict_id];
+        int offset = (int)words->offsets_by_length[i];
+        brotli_reg_t shift = words->size_bits_by_length[i];
+        int address = s->distance_code - s->max_distance - 1 -
+                      (int)compound_dictionary_size;
+        int mask = (int)BitMask(shift);
+        int word_idx = address & mask;
+        int transform_idx = address >> shift;
+        s->dist_rb_idx += s->distance_context;
+        offset += word_idx * i;
+        if ((transform_idx >= (int)transforms->num_transforms ||
+            words->size_bits_by_length[i] == 0) &&
+            s->dictionary->num_dictionaries > 1) {
+          uint8_t dict_id2;
+          int dist_remaining = address -
+              (int)(((1u << shift) & ~1u)) * (int)transforms->num_transforms;
+          for (dict_id2 = 0; dict_id2 < s->dictionary->num_dictionaries;
+              dict_id2++) {
+            const BrotliDictionary* words2 = s->dictionary->words[dict_id2];
+            if (dict_id2 != dict_id && words2->size_bits_by_length[i] != 0) {
+              const BrotliTransforms* transforms2 =
+                  s->dictionary->transforms[dict_id2];
+              brotli_reg_t shift2 = words2->size_bits_by_length[i];
+              int num = (int)((1u << shift2) & ~1u) *
+                  (int)transforms2->num_transforms;
+              if (dist_remaining < num) {
+                dict_id = dict_id2;
+                words = words2;
+                transforms = transforms2;
+                address = dist_remaining;
+                shift = shift2;
+                mask = (int)BitMask(shift);
+                word_idx = address & mask;
+                transform_idx = address >> shift;
+                offset = (int)words->offsets_by_length[i] + word_idx * i;
+                break;
+              }
+              dist_remaining -= num;
+            }
+          }
+        }
+        if (BROTLI_PREDICT_FALSE(words->size_bits_by_length[i] == 0)) {
+          BROTLI_LOG(("Invalid backward reference. pos: %d distance: %d "
+              "len: %d bytes left: %d\n",
+              pos, s->distance_code, i, s->meta_block_remaining_len));
+          return BROTLI_FAILURE(BROTLI_DECODER_ERROR_FORMAT_DICTIONARY);
+        }
+        if (BROTLI_PREDICT_FALSE(!words->data)) {
+          return BROTLI_FAILURE(BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET);
+        }
+        if (transform_idx < (int)transforms->num_transforms) {
+          const uint8_t* word = &words->data[offset];
+          int len = i;
+          if (transform_idx == transforms->cutOffTransforms[0]) {
+            memcpy(&s->ringbuffer[pos], word, (size_t)len);
+            BROTLI_LOG(("[ProcessCommands] dictionary word: [%.*s]\n",
+                        len, word));
+          } else {
+            len = BrotliTransformDictionaryWord(&s->ringbuffer[pos], word, len,
+                transforms, transform_idx);
+            BROTLI_LOG(("[ProcessCommands] dictionary word: [%.*s],"
+                        " transform_idx = %d, transformed: [%.*s]\n",
+                        i, word, transform_idx, len, &s->ringbuffer[pos]));
+            if (len == 0 && s->distance_code <= 120) {
+              BROTLI_LOG(("Invalid length-0 dictionary word after transform\n"));
+              return BROTLI_FAILURE(BROTLI_DECODER_ERROR_FORMAT_TRANSFORM);
+            }
+          }
+          pos += len;
+          s->meta_block_remaining_len -= len;
+          if (pos >= s->ringbuffer_size) {
+            s->state = BROTLI_STATE_COMMAND_POST_WRITE_1;
+            s->pos = pos;
+            s->loop_counter = i;
+            return BROTLI_DECODER_SUCCESS;
+          }
+        } else {
+          BROTLI_LOG(("Invalid backward reference. pos: %d distance: %d "
+              "len: %d bytes left: %d\n",
+              pos, s->distance_code, i, s->meta_block_remaining_len));
+          return BROTLI_FAILURE(BROTLI_DECODER_ERROR_FORMAT_TRANSFORM);
+        }
+      } else {
+        BROTLI_LOG(("Invalid backward reference. pos: %d distance: %d "
+            "len: %d bytes left: %d\n",
+            pos, s->distance_code, i, s->meta_block_remaining_len));
+        return BROTLI_FAILURE(BROTLI_DECODER_ERROR_FORMAT_DICTIONARY);
+      }
+      br_val = s->br.val_;
+      br_bit_pos = s->br.bit_pos_;
+      br_next_in = s->br.next_in;
+    }
+    BROTLI_LOG_UINT(s->meta_block_remaining_len);
+    if (s->meta_block_remaining_len <= 0) {
+      s->state = BROTLI_STATE_METABLOCK_DONE;
+      goto saveStateAndReturn;
+    }
+    goto CommandBegin;
+  }
+  s->dist_rb[s->dist_rb_idx & 3] = s->distance_code;
+  ++s->dist_rb_idx;
+  s->meta_block_remaining_len -= i;
+
+CommandPostWrapCopy:
+  {
+    uint8_t* const rb = s->ringbuffer;
+    const int rb_mask = s->ringbuffer_mask;
+    int wrap_guard = s->ringbuffer_size - pos;
+    int dist = s->distance_code;
+    while (--i >= 0) {
+      rb[pos] = rb[(pos - dist) & rb_mask];
+      ++pos;
+      if (BROTLI_PREDICT_FALSE(--wrap_guard == 0)) {
+        s->state = BROTLI_STATE_COMMAND_POST_WRITE_2;
+        goto saveStateAndReturn;
+      }
+    }
+  }
+  if (s->meta_block_remaining_len <= 0) {
+    s->state = BROTLI_STATE_METABLOCK_DONE;
+    goto saveStateAndReturn;
+  } else {
+    goto CommandBegin;
+  }
+
+NextLiteralBlock:
+  {
+    BrotliDecoderErrorCode status;
+    s->br.val_ = br_val & BitMask(br_bit_pos);
+    s->br.bit_pos_ = br_bit_pos;
+    s->br.next_in = br_next_in;
+    status = DecodeLiteralBlockSwitch(s);
+    br_val = s->br.val_;
+    br_bit_pos = s->br.bit_pos_;
+    br_next_in = s->br.next_in;
+    if (status != BROTLI_DECODER_SUCCESS) {
+      result = status;
+      goto saveStateAndReturn;
+    }
+  }
+  goto CommandInner;
+
+saveStateAndReturn:
+  s->br.val_ = br_val & BitMask(br_bit_pos);
+  s->br.bit_pos_ = br_bit_pos;
+  s->br.next_in = br_next_in;
+  s->pos = pos;
+  s->loop_counter = i;
+  return result;
+#else
   return ProcessCommandsInternal(0, s);
+#endif
 }
 
 static BROTLI_NOINLINE BrotliDecoderErrorCode SafeProcessCommands(
