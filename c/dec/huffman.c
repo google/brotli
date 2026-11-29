@@ -20,6 +20,8 @@ extern "C" {
 #if defined(BROTLI_RBIT)
 #define BROTLI_REVERSE_BITS_BASE \
   ((sizeof(brotli_reg_t) << 3) - BROTLI_REVERSE_BITS_MAX)
+#elif (BROTLI_64_BITS)
+#define BROTLI_REVERSE_BITS_BASE 0
 #else
 #define BROTLI_REVERSE_BITS_BASE 0
 static BROTLI_MODEL("small")
@@ -68,33 +70,108 @@ uint8_t kReverseBits[1 << BROTLI_REVERSE_BITS_MAX] = {
 static BROTLI_INLINE brotli_reg_t BrotliReverseBits(brotli_reg_t num) {
 #if defined(BROTLI_RBIT)
   return BROTLI_RBIT(num);
+#elif (BROTLI_64_BITS)
+  uint64_t x = (uint64_t)(num & 0xFFu);
+  const uint64_t m1 = 0x80200802u;
+  const uint64_t m2 = ((uint64_t)0x00000008u << 32) | 0x84422110u;
+  const uint64_t m3 = ((uint64_t)0x00000001u << 32) | 0x01010101u;
+  return (brotli_reg_t)(((((x * m1) & m2) * m3) >> 32) & 0xFFu);
 #else
-  return kReverseBits[num];
+  return kReverseBits[num & 0xFFu];
 #endif
 }
 
-/* Stores code in table[0], table[step], table[2*step], ..., table[end] */
-/* Assumes that end is an integer multiple of step */
-static BROTLI_INLINE void ReplicateValue(HuffmanCode* table,
+/* Zero-initializes all 4 bytes of HuffmanCode (including struct padding byte 1
+   under !BROTLI_HUFFMAN_CODE_FAST_LOAD) so Clang emits single 32-bit dword
+   stores and MSan sees 100% initialized shadow across 64-bit/vector copies. */
+static BROTLI_INLINE HuffmanCode MakeCleanHuffmanCode(
+    uint8_t bits, uint16_t value) {
+#if !defined(BROTLI_HUFFMAN_CODE_FAST_LOAD) && (BROTLI_LITTLE_ENDIAN)
+  if (sizeof(HuffmanCode) == 4 && offsetof(HuffmanCode, bits) == 0 &&
+      offsetof(HuffmanCode, value) == 2) {
+    uint32_t raw = (uint32_t)bits | ((uint32_t)value << 16);
+    HuffmanCode res;
+    memcpy(&res, &raw, 4);
+    return res;
+  }
+#endif
+  return ConstructHuffmanCode(bits, value);
+}
+
+/* 2x replicate helper for BrotliBuildCodeLengthsHuffmanTable (holds callee-saved
+   register pressure at 16 B frame size under Crosstool Clang -c opt). */
+static BROTLI_INLINE void ReplicateValue2(HuffmanCode* BROTLI_RESTRICT table,
+                                          int step, int end,
+                                          HuffmanCode code) {
+  size_t s = (size_t)step;
+  size_t e = (size_t)end;
+  if (e == s) {
+    table[0] = code;
+    return;
+  }
+  {
+    HuffmanCode* p = table;
+    HuffmanCode* const limit = table + e;
+    size_t s2 = s << 1;
+    do {
+      p[0] = code;
+      p[s] = code;
+      p += s2;
+    } while (p < limit);
+  }
+}
+
+/* Stores code in table[0], table[step], table[2*step], ..., table[end - step].
+   Assumes that step and end are powers of two with step <= end. */
+static BROTLI_INLINE void ReplicateValue(HuffmanCode* BROTLI_RESTRICT table,
                                          int step, int end,
                                          HuffmanCode code) {
-  do {
-    end -= step;
-    table[end] = code;
-  } while (end > 0);
+  size_t s = (size_t)step;
+  size_t e = (size_t)end;
+  size_t s2;
+  if (e == s) {
+    table[0] = code;
+    return;
+  }
+  s2 = s << 1;
+  if (e == s2) {
+    table[0] = code;
+    table[s] = code;
+    return;
+  }
+  {
+    HuffmanCode* p = table;
+    HuffmanCode* const limit = table + e;
+    do {
+      p[0] = code;
+      p[s] = code;
+      p += s2;
+      p[0] = code;
+      p[s] = code;
+      p += s2;
+    } while (p < limit);
+  }
 }
 
 /* Returns the table width of the next 2nd level table. |count| is the histogram
    of bit lengths for the remaining symbols, |len| is the code length of the
-   next processed symbol. */
+   next processed symbol, and |first_count| is the remaining count at |len|. */
 static BROTLI_INLINE int NextTableBitSize(const uint16_t* const count,
-                                          int len, int root_bits) {
+                                          int len, int root_bits,
+                                          int first_count) {
   int left = 1 << (len - root_bits);
-  while (len < BROTLI_HUFFMAN_MAX_CODE_LENGTH) {
-    left -= count[len];
-    if (left <= 0) break;
-    ++len;
-    left <<= 1;
+  if (len < BROTLI_HUFFMAN_MAX_CODE_LENGTH) {
+    left -= first_count;
+    if (left > 0) {
+      ++len;
+      left <<= 1;
+      while (len < BROTLI_HUFFMAN_MAX_CODE_LENGTH) {
+        left -= count[len];
+        if (left <= 0) break;
+        ++len;
+        left <<= 1;
+      }
+    }
   }
   return len - root_bits;
 }
@@ -102,49 +179,54 @@ static BROTLI_INLINE int NextTableBitSize(const uint16_t* const count,
 void BrotliBuildCodeLengthsHuffmanTable(HuffmanCode* table,
                                         const uint8_t* const code_lengths,
                                         uint16_t* count) {
+  HuffmanCode* BROTLI_RESTRICT rtable = table;
+  const uint8_t* BROTLI_RESTRICT cl = code_lengths;
+  const uint16_t* BROTLI_RESTRICT cnt = count;
   HuffmanCode code;       /* current table entry */
   int symbol;             /* symbol index in original or sorted table */
   brotli_reg_t key;       /* prefix code */
   brotli_reg_t key_step;  /* prefix code addend */
   int step;               /* step size to replicate values in current table */
   int table_size;         /* size of current table */
-  int sorted[BROTLI_CODE_LENGTH_CODES];  /* symbols sorted by code length */
-  /* offsets in sorted table for each length */
-  int offset[BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH + 1];
+  uint8_t sorted[32];     /* symbols sorted by code length (power-of-2 pad) */
+  uint8_t offset[8];      /* offsets in sorted table for each length */
+  uint8_t sum;
   int bits;
   int bits_count;
   BROTLI_DCHECK(BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH <=
                 BROTLI_REVERSE_BITS_MAX);
   BROTLI_DCHECK(BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH == 5);
 
-  /* Generate offsets into sorted symbol table by code length. */
-  symbol = -1;
-  bits = 1;
-  /* BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH == 5 */
-  BROTLI_REPEAT_5({
-    symbol += count[bits];
-    offset[bits] = symbol;
-    bits++;
-  });
-  /* Symbols with code length 0 are placed after all other symbols. */
-  offset[0] = BROTLI_CODE_LENGTH_CODES - 1;
+  /* Generate 0-based ascending offsets into sorted symbol table by length. */
+  sum = 0;
+  offset[1] = 0;
+  sum = (uint8_t)(sum + cnt[1]);
+  offset[2] = sum;
+  sum = (uint8_t)(sum + cnt[2]);
+  offset[3] = sum;
+  sum = (uint8_t)(sum + cnt[3]);
+  offset[4] = sum;
+  sum = (uint8_t)(sum + cnt[4]);
+  offset[5] = sum;
+  sum = (uint8_t)(sum + cnt[5]);
+  /* Symbols with code length 0 are placed after all non-zero symbols. */
+  offset[0] = sum;
+  offset[6] = sum;
+  offset[7] = sum;
 
-  /* Sort symbols by length, by symbol order within each length. */
-  symbol = BROTLI_CODE_LENGTH_CODES;
-  do {
-    BROTLI_REPEAT_6({
-      symbol--;
-      sorted[offset[code_lengths[symbol]]--] = symbol;
-    });
-  } while (symbol != 0);
+  /* Sort symbols by length, preserving ascending symbol order per length. */
+  for (symbol = 0; symbol < BROTLI_CODE_LENGTH_CODES; ++symbol) {
+    uint8_t len = cl[symbol] & 7u;
+    sorted[offset[len]++ & 31u] = (uint8_t)symbol;
+  }
 
   table_size = 1 << BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH;
 
   /* Special case: all symbols but one have 0 code length. */
-  if (offset[0] == 0) {
+  if (sum == 1) {
     code = ConstructHuffmanCode(0, (uint16_t)sorted[0]);
     for (key = 0; key < (brotli_reg_t)table_size; ++key) {
-      table[key] = code;
+      rtable[key] = code;
     }
     return;
   }
@@ -156,9 +238,10 @@ void BrotliBuildCodeLengthsHuffmanTable(HuffmanCode* table,
   bits = 1;
   step = 2;
   do {
-    for (bits_count = count[bits]; bits_count != 0; --bits_count) {
-      code = ConstructHuffmanCode((uint8_t)bits, (uint16_t)sorted[symbol++]);
-      ReplicateValue(&table[BrotliReverseBits(key)], step, table_size, code);
+    for (bits_count = cnt[bits]; bits_count != 0; --bits_count) {
+      code = ConstructHuffmanCode(
+          (uint8_t)bits, (uint16_t)sorted[symbol++ & 31]);
+      ReplicateValue2(&rtable[BrotliReverseBits(key)], step, table_size, code);
       key += key_step;
     }
     step <<= 1;
@@ -170,8 +253,11 @@ uint32_t BrotliBuildHuffmanTable(HuffmanCode* root_table,
                                  int root_bits,
                                  const uint16_t* const symbol_lists,
                                  uint16_t* count) {
+  HuffmanCode* BROTLI_RESTRICT rtable = root_table;
+  const uint16_t* BROTLI_RESTRICT syms = symbol_lists;
+  const uint16_t* BROTLI_RESTRICT cnt = count;
   HuffmanCode code;       /* current table entry */
-  HuffmanCode* table;     /* next available space in table */
+  HuffmanCode* BROTLI_RESTRICT table;  /* next available space in table */
   int len;                /* current code length */
   int symbol;             /* symbol index in original or sorted table */
   brotli_reg_t key;       /* prefix code */
@@ -190,16 +276,16 @@ uint32_t BrotliBuildHuffmanTable(HuffmanCode* root_table,
   BROTLI_DCHECK(BROTLI_HUFFMAN_MAX_CODE_LENGTH - root_bits <=
                 BROTLI_REVERSE_BITS_MAX);
 
-  while (symbol_lists[max_length] == 0xFFFF) max_length--;
+  while (syms[max_length] == 0xFFFF) max_length--;
   max_length += BROTLI_HUFFMAN_MAX_CODE_LENGTH + 1;
 
-  table = root_table;
+  table = rtable;
   table_bits = root_bits;
   table_size = 1 << table_bits;
   total_size = table_size;
 
-  /* Fill in the root table. Reduce the table size to if possible,
-     and create the repetitions by memcpy. */
+  /* Fill in the root table. Reduce the table size if possible,
+     and replicate the filled prefix to cover the remaining slots. */
   if (table_bits > max_length) {
     table_bits = max_length;
     table_size = 1 << table_bits;
@@ -210,9 +296,9 @@ uint32_t BrotliBuildHuffmanTable(HuffmanCode* root_table,
   step = 2;
   do {
     symbol = bits - (BROTLI_HUFFMAN_MAX_CODE_LENGTH + 1);
-    for (bits_count = count[bits]; bits_count != 0; --bits_count) {
-      symbol = symbol_lists[symbol];
-      code = ConstructHuffmanCode((uint8_t)bits, (uint16_t)symbol);
+    for (bits_count = cnt[bits]; bits_count != 0; --bits_count) {
+      symbol = syms[symbol];
+      code = MakeCleanHuffmanCode((uint8_t)bits, (uint16_t)symbol);
       ReplicateValue(&table[BrotliReverseBits(key)], step, table_size, code);
       key += key_step;
     }
@@ -222,8 +308,20 @@ uint32_t BrotliBuildHuffmanTable(HuffmanCode* root_table,
 
   /* If root_bits != table_bits then replicate to fill the remaining slots. */
   while (total_size != table_size) {
-    memcpy(&table[table_size], &table[0],
-           (size_t)table_size * sizeof(table[0]));
+    HuffmanCode* src = table;
+    HuffmanCode* dst = table + table_size;
+    HuffmanCode* const end = dst;
+    while (end - src >= 4) {
+      dst[0] = src[0];
+      dst[1] = src[1];
+      dst[2] = src[2];
+      dst[3] = src[3];
+      src += 4;
+      dst += 4;
+    }
+    while (src < end) {
+      *dst++ = *src++;
+    }
     table_size <<= 1;
   }
 
@@ -233,21 +331,21 @@ uint32_t BrotliBuildHuffmanTable(HuffmanCode* root_table,
   sub_key_step = BROTLI_REVERSE_BITS_LOWEST;
   for (len = root_bits + 1, step = 2; len <= max_length; ++len) {
     symbol = len - (BROTLI_HUFFMAN_MAX_CODE_LENGTH + 1);
-    for (; count[len] != 0; --count[len]) {
+    for (bits_count = cnt[len]; bits_count != 0; --bits_count) {
       if (sub_key == (BROTLI_REVERSE_BITS_LOWEST << 1U)) {
         table += table_size;
-        table_bits = NextTableBitSize(count, len, root_bits);
+        table_bits = NextTableBitSize(cnt, len, root_bits, bits_count);
         table_size = 1 << table_bits;
         total_size += table_size;
         sub_key = BrotliReverseBits(key);
         key += key_step;
-        root_table[sub_key] = ConstructHuffmanCode(
+        rtable[sub_key] = MakeCleanHuffmanCode(
             (uint8_t)(table_bits + root_bits),
-            (uint16_t)(((size_t)(table - root_table)) - sub_key));
+            (uint16_t)(((size_t)(table - rtable)) - sub_key));
         sub_key = 0;
       }
-      symbol = symbol_lists[symbol];
-      code = ConstructHuffmanCode((uint8_t)(len - root_bits), (uint16_t)symbol);
+      symbol = syms[symbol];
+      code = MakeCleanHuffmanCode((uint8_t)(len - root_bits), (uint16_t)symbol);
       ReplicateValue(
           &table[BrotliReverseBits(sub_key)], step, table_size, code);
       sub_key += sub_key_step;
@@ -262,73 +360,98 @@ uint32_t BrotliBuildSimpleHuffmanTable(HuffmanCode* table,
                                        int root_bits,
                                        uint16_t* val,
                                        uint32_t num_symbols) {
+  HuffmanCode* BROTLI_RESTRICT rtable = table;
   uint32_t table_size = 1;
   const uint32_t goal_size = 1U << root_bits;
   switch (num_symbols) {
     case 0:
-      table[0] = ConstructHuffmanCode(0, val[0]);
+      rtable[0] = MakeCleanHuffmanCode(0, val[0]);
       break;
-    case 1:
-      if (val[1] > val[0]) {
-        table[0] = ConstructHuffmanCode(1, val[0]);
-        table[1] = ConstructHuffmanCode(1, val[1]);
+    case 1: {
+      uint16_t v0 = val[0];
+      uint16_t v1 = val[1];
+      if (v1 > v0) {
+        rtable[0] = MakeCleanHuffmanCode(1, v0);
+        rtable[1] = MakeCleanHuffmanCode(1, v1);
       } else {
-        table[0] = ConstructHuffmanCode(1, val[1]);
-        table[1] = ConstructHuffmanCode(1, val[0]);
+        rtable[0] = MakeCleanHuffmanCode(1, v1);
+        rtable[1] = MakeCleanHuffmanCode(1, v0);
       }
       table_size = 2;
       break;
-    case 2:
-      table[0] = ConstructHuffmanCode(1, val[0]);
-      table[2] = ConstructHuffmanCode(1, val[0]);
-      if (val[2] > val[1]) {
-        table[1] = ConstructHuffmanCode(2, val[1]);
-        table[3] = ConstructHuffmanCode(2, val[2]);
+    }
+    case 2: {
+      uint16_t v0 = val[0];
+      uint16_t v1 = val[1];
+      uint16_t v2 = val[2];
+      HuffmanCode c0 = MakeCleanHuffmanCode(1, v0);
+      rtable[0] = c0;
+      rtable[2] = c0;
+      if (v2 > v1) {
+        rtable[1] = MakeCleanHuffmanCode(2, v1);
+        rtable[3] = MakeCleanHuffmanCode(2, v2);
       } else {
-        table[1] = ConstructHuffmanCode(2, val[2]);
-        table[3] = ConstructHuffmanCode(2, val[1]);
+        rtable[1] = MakeCleanHuffmanCode(2, v2);
+        rtable[3] = MakeCleanHuffmanCode(2, v1);
       }
       table_size = 4;
       break;
+    }
     case 3: {
-      int i, k;
-      for (i = 0; i < 3; ++i) {
-        for (k = i + 1; k < 4; ++k) {
-          if (val[k] < val[i]) {
-            uint16_t t = val[k];
-            val[k] = val[i];
-            val[i] = t;
-          }
-        }
-      }
-      table[0] = ConstructHuffmanCode(2, val[0]);
-      table[2] = ConstructHuffmanCode(2, val[1]);
-      table[1] = ConstructHuffmanCode(2, val[2]);
-      table[3] = ConstructHuffmanCode(2, val[3]);
+      uint16_t v0 = val[0];
+      uint16_t v1 = val[1];
+      uint16_t v2 = val[2];
+      uint16_t v3 = val[3];
+      uint16_t t;
+      if (v1 < v0) { t = v0; v0 = v1; v1 = t; }
+      if (v3 < v2) { t = v2; v2 = v3; v3 = t; }
+      if (v2 < v0) { t = v0; v0 = v2; v2 = t; }
+      if (v3 < v1) { t = v1; v1 = v3; v3 = t; }
+      if (v2 < v1) { t = v1; v1 = v2; v2 = t; }
+      val[0] = v0;
+      val[1] = v1;
+      val[2] = v2;
+      val[3] = v3;
+      rtable[0] = MakeCleanHuffmanCode(2, v0);
+      rtable[2] = MakeCleanHuffmanCode(2, v1);
+      rtable[1] = MakeCleanHuffmanCode(2, v2);
+      rtable[3] = MakeCleanHuffmanCode(2, v3);
       table_size = 4;
       break;
     }
     case 4: {
-      if (val[3] < val[2]) {
-        uint16_t t = val[3];
-        val[3] = val[2];
-        val[2] = t;
+      uint16_t v0 = val[0];
+      uint16_t v1 = val[1];
+      uint16_t v2 = val[2];
+      uint16_t v3 = val[3];
+      HuffmanCode c0;
+      HuffmanCode c1;
+      if (v3 < v2) {
+        uint16_t t = v3;
+        v3 = v2;
+        v2 = t;
+        val[2] = v2;
+        val[3] = v3;
       }
-      table[0] = ConstructHuffmanCode(1, val[0]);
-      table[1] = ConstructHuffmanCode(2, val[1]);
-      table[2] = ConstructHuffmanCode(1, val[0]);
-      table[3] = ConstructHuffmanCode(3, val[2]);
-      table[4] = ConstructHuffmanCode(1, val[0]);
-      table[5] = ConstructHuffmanCode(2, val[1]);
-      table[6] = ConstructHuffmanCode(1, val[0]);
-      table[7] = ConstructHuffmanCode(3, val[3]);
+      c0 = MakeCleanHuffmanCode(1, v0);
+      c1 = MakeCleanHuffmanCode(2, v1);
+      rtable[0] = c0;
+      rtable[1] = c1;
+      rtable[2] = c0;
+      rtable[3] = MakeCleanHuffmanCode(3, v2);
+      rtable[4] = c0;
+      rtable[5] = c1;
+      rtable[6] = c0;
+      rtable[7] = MakeCleanHuffmanCode(3, v3);
       table_size = 8;
       break;
     }
   }
   while (table_size != goal_size) {
-    memcpy(&table[table_size], &table[0],
-           (size_t)table_size * sizeof(table[0]));
+    uint32_t j;
+    for (j = 0; j < table_size; ++j) {
+      rtable[table_size + j] = rtable[j];
+    }
     table_size <<= 1;
   }
   return goal_size;
