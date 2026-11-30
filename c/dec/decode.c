@@ -19,6 +19,14 @@
 #include "prefix.h"
 #include "state.h"
 
+#if defined(BROTLI_DEC_GOOGLE_HWY) && !defined(BROTLI_BUILD_PORTABLE) && \
+    !defined(BROTLI_BUILD_ENDIAN_NEUTRAL) && !defined(BROTLI_BUILD_32_BIT)
+#include "third_party/brotli/dec/hwy_google.h"
+#define BROTLI_DEC_USE_GOOGLE_HWY 1
+#else
+#define BROTLI_DEC_USE_GOOGLE_HWY 0
+#endif
+
 #if defined(BROTLI_TARGET_NEON)
 #include <arm_neon.h>
 #endif
@@ -647,6 +655,12 @@ static BROTLI_INLINE void ProcessRepeatedCodeLength(brotli_reg_t code_len,
 static BrotliDecoderErrorCode ReadSymbolCodeLengths(
     brotli_reg_t alphabet_size, BrotliDecoderState* s) {
   BrotliBitReader* br = &s->br;
+#if BROTLI_DEC_USE_GOOGLE_HWY
+  if (!BrotliWarmupBitReader(br)) {
+    return BROTLI_DECODER_NEEDS_MORE_INPUT;
+  }
+  return BrotliReadSymbolCodeLengthsHwy(alphabet_size, s);
+#else
   BrotliMetablockHeaderArena* h = &s->arena.header;
   brotli_reg_t symbol = h->symbol;
   brotli_reg_t repeat = h->repeat;
@@ -692,6 +706,7 @@ static BrotliDecoderErrorCode ReadSymbolCodeLengths(
   }
   h->space = space;
   return BROTLI_DECODER_SUCCESS;
+#endif
 }
 
 static BrotliDecoderErrorCode SafeReadSymbolCodeLengths(
@@ -978,6 +993,9 @@ static BROTLI_INLINE BROTLI_BOOL SafeReadBlockLength(
    inner for loop with do-while. */
 static BROTLI_NOINLINE void InverseMoveToFrontTransform(
     uint8_t* v, brotli_reg_t v_len, BrotliDecoderState* state) {
+#if BROTLI_DEC_USE_GOOGLE_HWY
+  BrotliInverseMoveToFrontTransformHwy(v, v_len, state);
+#else
   /* Reinitialize elements that could have been changed. */
   brotli_reg_t i = 1;
   brotli_reg_t upper_bound = state->mtf_upper_bound;
@@ -1011,6 +1029,7 @@ static BROTLI_NOINLINE void InverseMoveToFrontTransform(
   }
   /* Remember amount of elements to be reinitialized. */
   state->mtf_upper_bound = upper_bound >> 2;
+#endif
 }
 
 /* Decodes a series of Huffman table using ReadHuffmanCode function. */
@@ -1220,6 +1239,9 @@ static BROTLI_INLINE BrotliDecoderErrorCode DecodeBlockTypeAndLength(
 
 static BROTLI_INLINE void DetectTrivialLiteralBlockTypes(
     BrotliDecoderState* s) {
+#if BROTLI_DEC_USE_GOOGLE_HWY
+  BrotliDetectTrivialLiteralBlockTypesHwy(s);
+#else
   size_t i;
   for (i = 0; i < 8; ++i) s->trivial_literal_contexts[i] = 0;
   for (i = 0; i < s->num_block_types[0]; i++) {
@@ -1235,6 +1257,7 @@ static BROTLI_INLINE void DetectTrivialLiteralBlockTypes(
       s->trivial_literal_contexts[i >> 5] |= 1u << (i & 31);
     }
   }
+#endif
 }
 
 static BROTLI_INLINE void PrepareLiteralDecoding(BrotliDecoderState* s) {
@@ -2395,7 +2418,15 @@ saveStateAndReturn:
 
 static BROTLI_NOINLINE BrotliDecoderErrorCode ProcessCommands(
     BrotliDecoderState* s) {
+#if BROTLI_DEC_USE_GOOGLE_HWY
+  if (!BrotliCheckInputAmount(&s->br)) {
+    return BROTLI_DECODER_NEEDS_MORE_INPUT;
+  }
+  BROTLI_UNUSED(BrotliWarmupBitReader(&s->br));
+  return BrotliProcessCommandsHwy(s, kCmdLut);
+#else
   return ProcessCommandsInternal(0, s);
+#endif
 }
 
 static BROTLI_NOINLINE BrotliDecoderErrorCode SafeProcessCommands(

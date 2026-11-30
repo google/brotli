@@ -11,6 +11,14 @@
 #include "common/constants.h"
 #include "common/platform.h"
 
+#if defined(BROTLI_DEC_GOOGLE_HWY) && !defined(BROTLI_BUILD_PORTABLE) && \
+    !defined(BROTLI_BUILD_ENDIAN_NEUTRAL) && !defined(BROTLI_BUILD_32_BIT)
+#include "third_party/brotli/dec/hwy_google.h"
+#define BROTLI_DEC_USE_GOOGLE_HWY 1
+#else
+#define BROTLI_DEC_USE_GOOGLE_HWY 0
+#endif
+
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
 #endif
@@ -84,6 +92,7 @@ static BROTLI_INLINE void ReplicateValue(HuffmanCode* table,
   } while (end > 0);
 }
 
+#if !BROTLI_DEC_USE_GOOGLE_HWY
 /* Returns the table width of the next 2nd level table. |count| is the histogram
    of bit lengths for the remaining symbols, |len| is the code length of the
    next processed symbol. */
@@ -98,6 +107,7 @@ static BROTLI_INLINE int NextTableBitSize(const uint16_t* const count,
   }
   return len - root_bits;
 }
+#endif
 
 void BrotliBuildCodeLengthsHuffmanTable(HuffmanCode* table,
                                         const uint8_t* const code_lengths,
@@ -170,6 +180,9 @@ uint32_t BrotliBuildHuffmanTable(HuffmanCode* root_table,
                                  int root_bits,
                                  const uint16_t* const symbol_lists,
                                  uint16_t* count) {
+#if BROTLI_DEC_USE_GOOGLE_HWY
+  return BrotliBuildHuffmanTableHwy(root_table, root_bits, symbol_lists, count);
+#else
   HuffmanCode code;       /* current table entry */
   HuffmanCode* table;     /* next available space in table */
   int len;                /* current code length */
@@ -256,12 +269,16 @@ uint32_t BrotliBuildHuffmanTable(HuffmanCode* root_table,
     sub_key_step >>= 1;
   }
   return (uint32_t)total_size;
+#endif
 }
 
 uint32_t BrotliBuildSimpleHuffmanTable(HuffmanCode* table,
                                        int root_bits,
                                        uint16_t* val,
                                        uint32_t num_symbols) {
+#if BROTLI_DEC_USE_GOOGLE_HWY
+  return BrotliBuildSimpleHuffmanTableHwy(table, root_bits, val, num_symbols);
+#else
   uint32_t table_size = 1;
   const uint32_t goal_size = 1U << root_bits;
   switch (num_symbols) {
@@ -332,6 +349,7 @@ uint32_t BrotliBuildSimpleHuffmanTable(HuffmanCode* table,
     table_size <<= 1;
   }
   return goal_size;
+#endif
 }
 
 #if defined(__cplusplus) || defined(c_plusplus)
