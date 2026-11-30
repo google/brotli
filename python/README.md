@@ -31,6 +31,10 @@ like this on Fedora:
 
     $ dnf install brotli brotli-devel
 
+or this on openSUSE:
+
+    $ zypper install brotli libbrotli-devel
+
 ### Development
 
 You may run the following commands from this directory:
