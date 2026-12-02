@@ -448,3 +448,21 @@ func TestEncoderStreamOffset(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+func TestEncoderStreamOffsetOutOfRange(t *testing.T) {
+	offsets := []int64{-1, math.MaxUint32 + 1}
+	for _, offset := range offsets {
+		if int64(int(offset)) != offset {
+			continue // Not representable in int on this platform.
+		}
+		out := bytes.Buffer{}
+		e := cbrotli.NewWriter(&out, cbrotli.WriterOptions{
+			Quality:      5,
+			StreamOffset: int(offset),
+		})
+		if _, err := e.Write([]byte("hello")); err == nil {
+			t.Errorf("StreamOffset %d: Write() succeeded, want error", offset)
+		}
+		e.Close()
+	}
+}

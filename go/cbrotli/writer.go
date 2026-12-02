@@ -45,6 +45,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"runtime"
 	"unsafe"
 )
@@ -145,7 +146,9 @@ func NewWriter(dst io.Writer, options WriterOptions) *Writer {
 			healthy = false
 		}
 	}
-	if options.StreamOffset > 0 {
+	if options.StreamOffset < 0 || uint64(options.StreamOffset) > math.MaxUint32 {
+		healthy = false
+	} else if options.StreamOffset > 0 {
 		if C.BrotliEncoderSetParameter(
 			state, C.BROTLI_PARAM_STREAM_OFFSET, (C.uint32_t)(options.StreamOffset)) == 0 {
 			healthy = false
