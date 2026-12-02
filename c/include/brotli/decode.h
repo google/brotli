@@ -174,7 +174,9 @@ BROTLI_DEC_API BROTLI_BOOL BrotliDecoderSetParameter(
  */
 BROTLI_DEC_API BROTLI_BOOL BrotliDecoderAttachDictionary(
     BrotliDecoderState* state, BrotliSharedDictionaryType type,
-    size_t data_size, const uint8_t data[BROTLI_ARRAY_PARAM(data_size)]);
+    size_t data_size,
+    const uint8_t data[BROTLI_ARRAY_PARAM(data_size)]
+        BROTLI_COUNTED_BY(data_size));
 
 /**
  * Creates an instance of ::BrotliDecoderState and initializes it.
@@ -223,9 +225,11 @@ BROTLI_DEC_API void BrotliDecoderDestroyInstance(BrotliDecoderState* state);
  */
 BROTLI_DEC_API BrotliDecoderResult BrotliDecoderDecompress(
     size_t encoded_size,
-    const uint8_t encoded_buffer[BROTLI_ARRAY_PARAM(encoded_size)],
+    const uint8_t encoded_buffer[BROTLI_ARRAY_PARAM(encoded_size)]
+        BROTLI_COUNTED_BY(encoded_size),
     size_t* decoded_size,
-    uint8_t decoded_buffer[BROTLI_ARRAY_PARAM(*decoded_size)]);
+    uint8_t decoded_buffer[BROTLI_ARRAY_PARAM(*decoded_size)]
+        BROTLI_COUNTED_BY(*decoded_size));
 
 /**
  * Decompresses the input stream to the output stream.
@@ -266,8 +270,10 @@ BROTLI_DEC_API BrotliDecoderResult BrotliDecoderDecompress(
  *          input might be consumed and no more output will be produced
  */
 BROTLI_DEC_API BrotliDecoderResult BrotliDecoderDecompressStream(
-  BrotliDecoderState* state, size_t* available_in, const uint8_t** next_in,
-  size_t* available_out, uint8_t** next_out, size_t* total_out);
+  BrotliDecoderState* state, size_t* available_in,
+  const uint8_t* BROTLI_COUNTED_BY(*available_in) * next_in,
+  size_t* available_out,
+  uint8_t* BROTLI_COUNTED_BY(*available_out) * next_out, size_t* total_out);
 
 /**
  * Checks if decoder has more output.
@@ -307,7 +313,7 @@ BROTLI_DEC_API BROTLI_BOOL BrotliDecoderHasMoreOutput(
  *                 out value is never greater than in value, unless it is @c 0
  * @returns pointer to output data
  */
-BROTLI_DEC_API const uint8_t* BrotliDecoderTakeOutput(
+BROTLI_DEC_API const uint8_t* BROTLI_COUNTED_BY(*size) BrotliDecoderTakeOutput(
     BrotliDecoderState* state, size_t* size);
 
 /**
