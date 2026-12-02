@@ -103,7 +103,9 @@ BROTLI_COMMON_API void BrotliSharedDictionaryDestroyInstance(
  */
 BROTLI_COMMON_API BROTLI_BOOL BrotliSharedDictionaryAttach(
     BrotliSharedDictionary* dict, BrotliSharedDictionaryType type,
-    size_t data_size, const uint8_t data[BROTLI_ARRAY_PARAM(data_size)]);
+    size_t data_size,
+    const uint8_t data[BROTLI_ARRAY_PARAM(data_size)]
+        BROTLI_COUNTED_BY(data_size));
 
 #if defined(__cplusplus) || defined(c_plusplus)
 }  /* extern "C" */
