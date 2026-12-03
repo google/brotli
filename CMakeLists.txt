@@ -260,6 +260,17 @@ if (NOT BROTLI_DISABLE_TESTS AND BROTLI_BUILD_TOOLS)
   include(CTest)
   enable_testing()
 
+  if (BUILD_TESTING)
+    add_executable(brotli_encoder_dictionary_test tests/encoder_dictionary_test.c)
+    target_link_libraries(brotli_encoder_dictionary_test brotlienc brotlidec)
+    add_test(NAME "${BROTLI_TEST_PREFIX}encoder_dictionary"
+      COMMAND ${BROTLI_WRAPPER} $<TARGET_FILE:brotli_encoder_dictionary_test>)
+    if (BROTLI_WRAPPER_LD_PREFIX)
+      set_tests_properties("${BROTLI_TEST_PREFIX}encoder_dictionary" PROPERTIES
+        ENVIRONMENT "QEMU_LD_PREFIX=${BROTLI_WRAPPER_LD_PREFIX}")
+    endif()
+  endif()
+
   set(ROUNDTRIP_INPUTS
     tests/testdata/alice29.txt
     tests/testdata/asyoulik.txt
