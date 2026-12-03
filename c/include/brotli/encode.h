@@ -276,7 +276,14 @@ typedef enum BrotliEncoderParameter {
    * LZ77 and Huffman coding.
    * Default is 2048.
    */
-  BROTLI_PARAM_MIN_BASE64_REGION_LEN = 14
+  BROTLI_PARAM_MIN_BASE64_REGION_LEN = 14,
+  /**
+   * Engage Highway SIMD encoder kernels when available.
+   *
+   * When enabled (1), uses runtime-dispatched Highway SIMD kernels for
+   * supported encoder hot paths. Default is 0 (disabled).
+   */
+  BROTLI_PARAM_USE_HWY = 15
 } BrotliEncoderParameter;
 
 /**

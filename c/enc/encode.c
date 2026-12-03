@@ -35,6 +35,9 @@
 #include "ringbuffer.h"
 #include "utf8_util.h"
 #include "write_bits.h"
+#if defined(BROTLI_GOOGLE_HWY)
+#include "hwy_google.h"
+#endif
 
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
@@ -125,6 +128,11 @@ BROTLI_BOOL BrotliEncoderSetParameter(
     case BROTLI_PARAM_HASHER_OPT:
       if ((value != 0) && (value != 1)) return BROTLI_FALSE;
       state->params.hasher_opt = TO_BROTLI_BOOL(value);
+      return BROTLI_TRUE;
+
+    case BROTLI_PARAM_USE_HWY:
+      if ((value != 0) && (value != 1)) return BROTLI_FALSE;
+      state->params.use_hwy = TO_BROTLI_BOOL(value);
       return BROTLI_TRUE;
 
     default: return BROTLI_FALSE;
@@ -497,9 +505,18 @@ static ContextType ChooseContextMode(const BrotliEncoderParams* params,
     const size_t length) {
   /* We only do the computation for the option of something else than
      CONTEXT_UTF8 for the highest qualities */
-  if (params->quality >= MIN_QUALITY_FOR_HQ_BLOCK_SPLITTING &&
-      !BrotliIsMostlyUTF8(data, pos, mask, length, kMinUTF8Ratio)) {
-    return CONTEXT_SIGNED;
+  if (params->quality >= MIN_QUALITY_FOR_HQ_BLOCK_SPLITTING) {
+#if defined(BROTLI_GOOGLE_HWY)
+    BROTLI_BOOL is_utf8 = params->use_hwy
+        ? BrotliIsMostlyUTF8Hwy(data, pos, mask, length, kMinUTF8Ratio)
+        : BrotliIsMostlyUTF8(data, pos, mask, length, kMinUTF8Ratio);
+#else
+    BROTLI_BOOL is_utf8 =
+        BrotliIsMostlyUTF8(data, pos, mask, length, kMinUTF8Ratio);
+#endif
+    if (!is_utf8) {
+      return CONTEXT_SIGNED;
+    }
   }
   return CONTEXT_UTF8;
 }
@@ -720,6 +737,7 @@ static void BrotliEncoderInitParams(BrotliEncoderParams* params) {
   params->min_base64_region_len = BROTLI_DEFAULT_MIN_BASE64_REGION_LEN;
   params->simd_hasher = BROTLI_DEFAULT_SIMD_HASHER;
   params->hasher_opt = BROTLI_FALSE;
+  params->use_hwy = BROTLI_FALSE;
   params->dist.distance_postfix_bits = 0;
   params->dist.num_direct_distance_codes = 0;
   params->dist.alphabet_size_max =

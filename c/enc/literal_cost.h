@@ -23,6 +23,10 @@ BROTLI_INTERNAL void BrotliEstimateBitCostsForLiterals(
     size_t pos, size_t len, size_t mask, const uint8_t* data, size_t* histogram,
     float* cost);
 
+BROTLI_INTERNAL void BrotliEstimateBitCostsForLiteralsWithHwy(
+    size_t pos, size_t len, size_t mask, const uint8_t* data, size_t* histogram,
+    float* cost, BROTLI_BOOL use_hwy);
+
 #if defined(__cplusplus) || defined(c_plusplus)
 }  /* extern "C" */
 #endif
