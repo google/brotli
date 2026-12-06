@@ -86,6 +86,10 @@ static BROTLI_BOOL BrotliFindAllStaticDictionaryMatchesFor(
       c = data[l++];
       node = BrotliTrieSub(&dictionary->trie, node, c);
     }
+    if (node && l >= min_length && node->len_) {
+      AddMatch(node->idx_, l, node->len_, matches);
+      has_found_match = BROTLI_TRUE;
+    }
     return has_found_match;
   }
 #endif  /* BROTLI_EXPERIMENTAL */
@@ -497,9 +501,15 @@ static BROTLI_BOOL BrotliFindAllStaticDictionaryMatchesFor(
 BROTLI_BOOL BrotliFindAllStaticDictionaryMatches(
     const BrotliEncoderDictionary* dictionary, const uint8_t* data,
     size_t min_length, size_t max_length, uint32_t* matches) {
-  BROTLI_BOOL has_found_match =
-      BrotliFindAllStaticDictionaryMatchesFor(
-          dictionary, data, min_length, max_length, matches);
+  BROTLI_BOOL has_found_match;
+  if (max_length > BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN) {
+    max_length = BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN;
+  }
+  if (min_length > max_length) {
+    return BROTLI_FALSE;
+  }
+  has_found_match = BrotliFindAllStaticDictionaryMatchesFor(
+      dictionary, data, min_length, max_length, matches);
 
   if (!!dictionary->parent && dictionary->parent->num_dictionaries > 1) {
     uint32_t matches2[BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN + 1];
