@@ -88,6 +88,27 @@ func TestDecodeTrailingData(t *testing.T) {
 	}
 }
 
+func TestDecodeUTF8Context(t *testing.T) {
+	// UTF-8 text with 3- and 4-byte sequences; the encoder picks the UTF8
+	// literal context mode for it, whose lookup table depends on lead bytes
+	// 0xE0..0xFF.
+	content := bytes.Repeat([]byte("今天天气很好，我们一起去公园散步吧。日本語のテキスト。한국어 텍스트. 😀🎉 "), 20)
+	for _, quality := range []int{5, 9, 11} {
+		encoded, err := cbrotli.Encode(content, cbrotli.WriterOptions{Quality: quality})
+		if err != nil {
+			t.Fatalf("Encode(quality=%d): %v", quality, err)
+		}
+		decoded, err := brotli.Decode(encoded)
+		if err != nil {
+			t.Errorf("Decode(quality=%d): %v", quality, err)
+			continue
+		}
+		if !bytes.Equal(decoded, content) {
+			t.Errorf("Decode(quality=%d) content:\n%q\nwant:\n%q", quality, decoded, content)
+		}
+	}
+}
+
 func TestEncodeDecode(t *testing.T) {
 	for _, test := range []struct {
 		data    []byte

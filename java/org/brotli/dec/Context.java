@@ -32,10 +32,13 @@ final class Context {
       lookup[1152 + i] = i & 1;
       lookup[1216 + i] = 2 + (i & 1);
     }
+    // utfRle contains a non-ASCII character; go through runes so that ports
+    // where strings are byte-indexed see the same values.
+    final int[] utfRleRunes = Utils.toUtf8Runes(utfRle);
     int offset = 1280;
     for (int k = 0; k < 19; ++k) {
       final int value = k & 3;
-      final int rep = (int) utfRle.charAt(k) - 32;
+      final int rep = utfRleRunes[k] - 32;
       for (int i = 0; i < rep; ++i) {
         lookup[offset++] = value;
       }
