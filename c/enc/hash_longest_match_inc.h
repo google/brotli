@@ -175,6 +175,13 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
   uint32_t* BROTLI_RESTRICT bucket = &buckets[key << self->block_bits_];
   PREFETCH_L1(bucket);
   if (self->block_bits_ > 4) PREFETCH_L1(bucket + 16);
+  /* The next search most often starts at the next position. */
+  if (max_length >= 8 && cur_ix_masked + 8 <= ring_buffer_mask) {
+    const uint32_t next_key =
+        FN(HashBytes)(&data[cur_ix_masked + 1], self->hash_shift_);
+    PREFETCH_L1(&num[next_key]);
+    PREFETCH_L1(&buckets[next_key << self->block_bits_]);
+  }
   out->len = 0;
   out->len_code_delta = 0;
 
@@ -227,20 +234,21 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
   {
     const size_t down =
         (num[key] > self->block_size_) ? (num[key] - self->block_size_) : 0u;
-    for (i = num[key]; i > down;) {
+    /* Bytes of the current position that every candidate is compared with;
+       they change only when a better match is found. */
+    uint32_t cur_tail = (cur_ix_masked + best_len > ring_buffer_mask) ? 0 :
+        BrotliUnalignedRead32(&data[cur_ix_masked + best_len - 3]);
+    for (i = (cur_ix_masked + best_len > ring_buffer_mask) ? down : num[key];
+         i > down;) {
       size_t prev_ix = bucket[--i & self->block_mask_];
       const size_t backward = cur_ix - prev_ix;
       if (BROTLI_PREDICT_FALSE(backward > max_backward)) {
         break;
       }
       prev_ix &= ring_buffer_mask;
-      if (cur_ix_masked + best_len > ring_buffer_mask) {
-        break;
-      }
       if (prev_ix + best_len > ring_buffer_mask ||
           /* compare 4 bytes ending at best_len + 1 */
-          BrotliUnalignedRead32(&data[cur_ix_masked + best_len - 3]) !=
-              BrotliUnalignedRead32(&data[prev_ix + best_len - 3])) {
+          cur_tail != BrotliUnalignedRead32(&data[prev_ix + best_len - 3])) {
         continue;
       }
       {
@@ -258,6 +266,9 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
             out->len = best_len;
             out->distance = backward;
             out->score = best_score;
+            if (cur_ix_masked + best_len > ring_buffer_mask) break;
+            cur_tail =
+                BrotliUnalignedRead32(&data[cur_ix_masked + best_len - 3]);
           }
         }
       }
