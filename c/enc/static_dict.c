@@ -23,6 +23,14 @@ static BROTLI_INLINE void AddMatch(size_t distance, size_t len, size_t len_code,
   matches[len] = BROTLI_MIN(uint32_t, matches[len], match);
 }
 
+static BROTLI_INLINE size_t DictionaryBucket(
+    const BrotliEncoderDictionary* dictionary, size_t key) {
+#if defined(BROTLI_EXPERIMENTAL)
+  if (dictionary->buckets32) return dictionary->buckets32[key];
+#endif  /* BROTLI_EXPERIMENTAL */
+  return dictionary->buckets[key];
+}
+
 static BROTLI_INLINE size_t DictMatchLength(const BrotliDictionary* dictionary,
                                             const uint8_t* data,
                                             size_t id,
@@ -90,7 +98,7 @@ static BROTLI_BOOL BrotliFindAllStaticDictionaryMatchesFor(
   }
 #endif  /* BROTLI_EXPERIMENTAL */
   {
-    size_t offset = dictionary->buckets[Hash15(data)];
+    size_t offset = DictionaryBucket(dictionary, Hash15(data));
     BROTLI_BOOL end = !offset;
     while (!end) {
       DictWord w = dictionary->dict_words[offset++];
@@ -335,7 +343,7 @@ static BROTLI_BOOL BrotliFindAllStaticDictionaryMatchesFor(
   /* Transforms with prefixes " " and "." */
   if (max_length >= 5 && (data[0] == ' ' || data[0] == '.')) {
     BROTLI_BOOL is_space = TO_BROTLI_BOOL(data[0] == ' ');
-    size_t offset = dictionary->buckets[Hash15(&data[1])];
+    size_t offset = DictionaryBucket(dictionary, Hash15(&data[1]));
     BROTLI_BOOL end = !offset;
     while (!end) {
       DictWord w = dictionary->dict_words[offset++];
@@ -430,7 +438,7 @@ static BROTLI_BOOL BrotliFindAllStaticDictionaryMatchesFor(
     if ((data[1] == ' ' &&
          (data[0] == 'e' || data[0] == 's' || data[0] == ',')) ||
         (data[0] == 0xC2 && data[1] == 0xA0)) {
-      size_t offset = dictionary->buckets[Hash15(&data[2])];
+      size_t offset = DictionaryBucket(dictionary, Hash15(&data[2]));
       BROTLI_BOOL end = !offset;
       while (!end) {
         DictWord w = dictionary->dict_words[offset++];
@@ -459,7 +467,7 @@ static BROTLI_BOOL BrotliFindAllStaticDictionaryMatchesFor(
          data[3] == 'e' && data[4] == ' ') ||
         (data[0] == '.' && data[1] == 'c' && data[2] == 'o' &&
          data[3] == 'm' && data[4] == '/')) {
-      size_t offset = dictionary->buckets[Hash15(&data[5])];
+      size_t offset = DictionaryBucket(dictionary, Hash15(&data[5]));
       BROTLI_BOOL end = !offset;
       while (!end) {
         DictWord w = dictionary->dict_words[offset++];
