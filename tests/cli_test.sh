@@ -104,6 +104,12 @@ function test::brotli_cli::concatenated() {
   EXPECT_SUCCEED "${BROTLI} -dc --concatenated full.br > full.unbr"
   cat ipsum.orig text.orig > full.orig
   EXPECT_FILE_CONTENT_EQ full.orig full.unbr
+  EXPECT_FAIL "${BROTLI} -t full.br"
+  EXPECT_SUCCEED "${BROTLI} -tK full.br"
+  EXPECT_SUCCEED "${BROTLI} --test --concatenated full.br"
+  cat one.br > truncated.br
+  head -c 3 two.br >> truncated.br
+  EXPECT_FAIL "${BROTLI} -tK truncated.br"
 }
 
 gbash::unit::main "$@"
