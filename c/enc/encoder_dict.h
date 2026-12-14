@@ -71,6 +71,10 @@ typedef struct BrotliEncoderDictionary {
   /* from static_dict_lut.h, for slow encoder */
   const uint16_t* buckets;
   const DictWord* dict_words;
+  /* Bucket starts for a custom word list. Its |dict_words| can have more than
+     65535 entries, which the 16-bit |buckets| cannot address. When set, it is
+     used instead of |buckets|. */
+  const uint32_t* buckets32;
   /* Heavy version, for use by slow encoder when there are custom transforms.
      Contains every possible transformed dictionary word in a trie. It encodes
      about as fast as the non-heavy encoder but consumes a lot of memory and
@@ -85,7 +89,7 @@ typedef struct BrotliEncoderDictionary {
   uint16_t* hash_table_data_words_;
   uint8_t* hash_table_data_lengths_;
   size_t buckets_alloc_size_;
-  uint16_t* buckets_data_;
+  uint32_t* buckets_data_;
   size_t dict_words_alloc_size_;
   DictWord* dict_words_data_;
   BrotliDictionary* words_instance_;
