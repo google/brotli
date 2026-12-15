@@ -32,7 +32,7 @@
 #include <brotli/port.h>  /* IWYU pragma: export */
 #include <brotli/types.h>  /* IWYU pragma: export */
 
-#if BROTLI_MSVC_VERSION_CHECK(18, 0, 0)
+#if BROTLI_MSVC_VERSION_CHECK(18, 0, 0) && !defined(__clang__)
 #include <intrin.h>
 #endif
 
@@ -541,7 +541,7 @@ static BROTLI_INLINE int brotli_safe_add_int(int a, int b, int* result) {
 #if BROTLI_GNUC_HAS_BUILTIN(__builtin_ctzll, 3, 4, 0) || \
     BROTLI_INTEL_VERSION_CHECK(16, 0, 0)
 #define BROTLI_TZCNT64 __builtin_ctzll
-#elif BROTLI_MSVC_VERSION_CHECK(18, 0, 0)
+#elif BROTLI_MSVC_VERSION_CHECK(18, 0, 0) && !defined(__clang__)
 #if defined(BROTLI_TARGET_X64) && !defined(_M_ARM64EC)
 #define BROTLI_TZCNT64 _tzcnt_u64
 #else /* BROTLI_TARGET_X64 */
@@ -558,7 +558,7 @@ static BROTLI_INLINE uint32_t BrotliBsf64Msvc(uint64_t x) {
 #if BROTLI_GNUC_HAS_BUILTIN(__builtin_clz, 3, 4, 0) || \
     BROTLI_INTEL_VERSION_CHECK(16, 0, 0)
 #define BROTLI_BSR32(x) (31u ^ (uint32_t)__builtin_clz(x))
-#elif BROTLI_MSVC_VERSION_CHECK(18, 0, 0)
+#elif BROTLI_MSVC_VERSION_CHECK(18, 0, 0) && !defined(__clang__)
 static BROTLI_INLINE uint32_t BrotliBsr32Msvc(uint32_t x) {
   unsigned long msb;
   _BitScanReverse(&msb, x);
@@ -631,7 +631,7 @@ BROTLI_UNUSED_FUNCTION void BrotliSuppressUnusedFunctions(void) {
     !defined(_M_ARM64EC)
 /* _mm_prefetch() is not defined outside of x86/x64 */
 /* https://msdn.microsoft.com/fr-fr/library/84szxsww(v=vs.90).aspx */
-#include <mmintrin.h>
+#include <xmmintrin.h>
 #define PREFETCH_L1(ptr) _mm_prefetch((const char*)(ptr), _MM_HINT_T0)
 #define PREFETCH_L2(ptr) _mm_prefetch((const char*)(ptr), _MM_HINT_T1)
 #elif BROTLI_GNUC_HAS_BUILTIN(__builtin_prefetch, 3, 1, 0)
@@ -668,10 +668,10 @@ BROTLI_UNUSED_FUNCTION void BrotliSuppressUnusedFunctions(void) {
 #define BROTLI_MAX_SIMD_QUALITY 7
 #endif
 
-#if defined(_MSC_VER)
-#define BROTLI_CRASH() __debugbreak(), (void)abort()
-#elif BROTLI_GNUC_HAS_BUILTIN(__builtin_trap, 3, 0, 0)
+#if BROTLI_GNUC_HAS_BUILTIN(__builtin_trap, 3, 0, 0)
 #define BROTLI_CRASH() (void)__builtin_trap()
+#elif defined(_MSC_VER)
+#define BROTLI_CRASH() __debugbreak(), (void)abort()
 #else
 #define BROTLI_CRASH() (void)abort()
 #endif
