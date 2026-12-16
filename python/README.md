@@ -31,6 +31,10 @@ like this on Fedora:
 
     $ dnf install brotli brotli-devel
 
+The bundled encoder uses `BROTLI_ENCODER_CLEANUP_ON_OOM` so Python can
+raise an exception on allocation failure. A system encoder may terminate
+the process instead, depending on its build settings.
+
 ### Development
 
 You may run the following commands from this directory:
