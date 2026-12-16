@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
  - build: honor bundled mode when installing man pages
+ - python: report allocation failures in the bundled encoder as Python exceptions
 
 ## [1.2.0] - 2025-10-27
 

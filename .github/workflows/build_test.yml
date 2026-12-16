@@ -381,6 +381,10 @@ jobs:
         python setup.py build_ext --inplace
         pytest ./python/tests
 
+    - name: Check bundled Python encoder allocation failures
+      if: ${{ matrix.name == 'python3.14:clang' && runner.os == 'Linux' }}
+      run: python python/tests/check_oom.py
+
   build_python_wheels:
     name: Python 3.15 wheels (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
