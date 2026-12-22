@@ -72,6 +72,15 @@ static const char kDecompressSinkError[] =
     "brotli: decoder process called with data when 'can_accept_more_data()' is "
     "False";
 static const char kDecompressError[] = "brotli: decoder failed";
+static const char kDictionaryError[] = "brotli: failed to attach dictionary";
+static const char kDictionaryReinitError[] =
+    "brotli: dictionaries can only be set at construction";
+
+typedef enum {
+  kInitOk,
+  kInitError,
+  kInitRejected
+} BrotliInitResult;
 
 /* clang-format off */
 PyDoc_STRVAR(brotli_error_doc,
@@ -80,7 +89,8 @@ PyDoc_STRVAR(brotli_Compressor_doc,
 "An object to compress a byte string.\n"
 "\n"
 "Signature:\n"
-"  Compressor(mode=MODE_GENERIC, quality=11, lgwin=22, lgblock=0)\n"
+"  Compressor(mode=MODE_GENERIC, quality=11, lgwin=22, lgblock=0,\n"
+"             *, dictionary=None)\n"
 "\n"
 "Args:\n"
 "  mode (int): The compression mode can be MODE_GENERIC (default),\n"
@@ -93,6 +103,8 @@ PyDoc_STRVAR(brotli_Compressor_doc,
 "  lgblock (int): Base 2 logarithm of the maximum input block size.\n"
 "    Must be 0 or in [16 .. 24]. If set to 0, the value will be set based\n"
 "    on the quality. Defaults to 0.\n"
+"  dictionary (bytes-like, optional): A raw prefix dictionary. The decoder\n"
+"    must be given the same dictionary. Defaults to None.\n"
 "\n"
 "Raises:\n"
 "  brotli.error: If arguments are invalid.\n");
@@ -149,7 +161,11 @@ PyDoc_STRVAR(brotli_Decompressor_doc,
 "An object to decompress a byte string.\n"
 "\n"
 "Signature:\n"
-"  Decompressor()\n"
+"  Decompressor(*, dictionary=None)\n"
+"\n"
+"Args:\n"
+"  dictionary (bytes-like, optional): The raw prefix dictionary used for\n"
+"    compression. Defaults to None.\n"
 "\n"
 "Raises:\n"
 "  brotli.error: If arguments are invalid.\n");
@@ -207,11 +223,13 @@ PyDoc_STRVAR(brotli_decompress__doc__,
 "Decompress a compressed byte string.\n"
 "\n"
 "Signature:\n"
-"  decompress(data) -> bytes\n"
+"  decompress(data, *, dictionary=None) -> bytes\n"
 "\n"
 "Args:\n"
 "  data (bytes): The input data;\n"
 "                MUST provide C-contiguous one-dimensional bytes view.\n"
+"  dictionary (bytes-like, optional): The raw prefix dictionary used for\n"
+"                compression. Defaults to None.\n"
 "\n"
 "Returns:\n"
 "  The decompressed byte string.\n"
@@ -267,6 +285,28 @@ static int get_data_view(PyObject* object, Py_buffer* view) {
 error:
   PyErr_SetString(PyExc_TypeError, kInvalidBufferError);
   return 0;
+}
+
+/* The native codecs borrow dictionary storage. Own immutable bytes rather
+   than retaining a view into a possibly mutable Python object. */
+static PyObject* copy_dictionary(PyObject* object) {
+  Py_buffer view;
+  PyObject* data;
+
+  if (PyBytes_CheckExact(object)) return Py_NewRef(object);
+  if (!get_data_view(object, &view)) return NULL;
+  data = PyBytes_FromStringAndSize((const char*)view.buf, view.len);
+  PyBuffer_Release(&view);
+  return data;
+}
+
+static BROTLI_BOOL attach_decoder_dictionary(BrotliDecoderState* state,
+                                             PyObject* data) {
+  size_t size = (size_t)PyBytes_GET_SIZE(data);
+  if (size == 0) return BROTLI_TRUE;
+  return BrotliDecoderAttachDictionary(
+      state, BROTLI_SHARED_DICTIONARY_RAW, size,
+      (const uint8_t*)PyBytes_AS_STRING(data));
 }
 
 /* --- Buffer --- */
@@ -386,6 +426,9 @@ static PyObject* Buffer_Finish(Buffer* buffer) {
 
 typedef struct {
   PyObject_HEAD BrotliEncoderState* enc;
+  PyObject* dictionary_data;
+  BrotliEncoderPreparedDictionary* dictionary;
+  int initialized;
   int healthy;
   int processing;
 } PyBrotli_Compressor;
@@ -400,6 +443,9 @@ static PyObject* brotli_Compressor_new(PyTypeObject* type, PyObject* args,
 
   self->healthy = 0;
   self->processing = 0;
+  self->dictionary_data = NULL;
+  self->dictionary = NULL;
+  self->initialized = 0;
   self->enc = BrotliEncoderCreateInstance(0, 0, 0);
   if (self->enc == NULL) {
     set_brotli_exception(self_type, kCompressCreateError);
@@ -411,63 +457,89 @@ static PyObject* brotli_Compressor_new(PyTypeObject* type, PyObject* args,
   return (PyObject*)self;
 }
 
-static int brotli_Compressor_init(PyBrotli_Compressor* self, PyObject* args,
-                                  PyObject* keywds) {
-  static const char* kwlist[] = {"mode", "quality", "lgwin", "lgblock", NULL};
+static BrotliInitResult brotli_Compressor_configure(
+    PyBrotli_Compressor* self, PyObject* args, PyObject* keywds) {
+  static const char* kwlist[] = {"mode", "quality", "lgwin", "lgblock",
+                                 "dictionary", NULL};
 
   PyObject* self_type = (PyObject*)Py_TYPE((PyObject*)self);
+  PyObject* dictionary = Py_None;
   unsigned char mode = BROTLI_DEFAULT_MODE;
   unsigned char quality = BROTLI_DEFAULT_QUALITY;
   unsigned char lgwin = BROTLI_DEFAULT_WINDOW;
   unsigned char lgblock = 0;
 
-  int ok = PyArg_ParseTupleAndKeywords(args, keywds, "|bbbb:Compressor",
-                                       (char**)kwlist, &mode, &quality, &lgwin,
-                                       &lgblock);
-
-  assert(self->healthy);
-
-  if (!ok) {
-    self->healthy = 0;
-    return -1;
+  if (self->dictionary_data != NULL) {
+    set_brotli_exception(self_type, kDictionaryReinitError);
+    return kInitRejected;
+  }
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "|bbbb$O:Compressor",
+                                    (char**)kwlist, &mode, &quality, &lgwin,
+                                    &lgblock, &dictionary)) {
+    return kInitError;
+  }
+  if (self->initialized && dictionary != Py_None) {
+    set_brotli_exception(self_type, kDictionaryReinitError);
+    return kInitRejected;
   }
 
   if ((mode == 0) || (mode == 1) || (mode == 2)) {
     BrotliEncoderSetParameter(self->enc, BROTLI_PARAM_MODE, (uint32_t)mode);
   } else {
     set_brotli_exception(self_type, kInvalidModeError);
-    self->healthy = 0;
-    return -1;
+    return kInitError;
   }
   if (quality <= 11) {
     BrotliEncoderSetParameter(self->enc, BROTLI_PARAM_QUALITY,
                               (uint32_t)quality);
   } else {
     set_brotli_exception(self_type, kInvalidQualityError);
-    self->healthy = 0;
-    return -1;
+    return kInitError;
   }
   if ((10 <= lgwin) && (lgwin <= 24)) {
     BrotliEncoderSetParameter(self->enc, BROTLI_PARAM_LGWIN, (uint32_t)lgwin);
   } else {
     set_brotli_exception(self_type, kInvalidLgwinError);
-    self->healthy = 0;
-    return -1;
+    return kInitError;
   }
   if ((lgblock == 0) || ((16 <= lgblock) && (lgblock <= 24))) {
     BrotliEncoderSetParameter(self->enc, BROTLI_PARAM_LGBLOCK,
                               (uint32_t)lgblock);
   } else {
     set_brotli_exception(self_type, kInvalidLgblockError);
-    self->healthy = 0;
-    return -1;
+    return kInitError;
   }
 
-  return 0;
+  if (dictionary != Py_None) {
+    self->dictionary_data = copy_dictionary(dictionary);
+    if (self->dictionary_data == NULL) {
+      return kInitError;
+    }
+    if (PyBytes_GET_SIZE(self->dictionary_data) == 0) {
+      Py_CLEAR(self->dictionary_data);
+    } else {
+      self->dictionary = BrotliEncoderPrepareDictionary(
+          BROTLI_SHARED_DICTIONARY_RAW,
+          (size_t)PyBytes_GET_SIZE(self->dictionary_data),
+          (const uint8_t*)PyBytes_AS_STRING(self->dictionary_data), quality,
+          NULL, NULL, NULL);
+      if (self->dictionary == NULL ||
+          !BrotliEncoderAttachPreparedDictionary(self->enc, self->dictionary)) {
+        set_brotli_exception(self_type, kDictionaryError);
+        return kInitError;
+      }
+    }
+  }
+
+  return kInitOk;
 }
 
 static void brotli_Compressor_dealloc(PyBrotli_Compressor* self) {
   if (self->enc) BrotliEncoderDestroyInstance(self->enc);
+  if (self->dictionary) {
+    BrotliEncoderDestroyPreparedDictionary(self->dictionary);
+  }
+  Py_XDECREF(self->dictionary_data);
   Py_TYPE(self)->tp_free((PyObject*)self);
 }
 
@@ -496,6 +568,20 @@ static void brotli_compressor_leave(PyBrotli_Compressor* self) {
   assert(self->processing == 1);
   self->processing = 0;
   BROTLI_CRITICAL_END;
+}
+
+static int brotli_Compressor_init(PyBrotli_Compressor* self, PyObject* args,
+                                  PyObject* keywds) {
+  BrotliInitResult result;
+  if (!brotli_compressor_enter(self)) return -1;
+  result = brotli_Compressor_configure(self, args, keywds);
+  BROTLI_CRITICAL_START;
+  if (result == kInitError) self->healthy = 0;
+  if (result == kInitOk) self->initialized = 1;
+  assert(self->processing == 1);
+  self->processing = 0;
+  BROTLI_CRITICAL_END;
+  return result == kInitOk ? 0 : -1;
 }
 
 /*
@@ -624,8 +710,10 @@ static PyObject* brotli_Compressor_finish(PyBrotli_Compressor* self) {
 
 typedef struct {
   PyObject_HEAD BrotliDecoderState* dec;
+  PyObject* dictionary_data;
   uint8_t* unconsumed_data;
   size_t unconsumed_data_length;
+  int initialized;
   int healthy;
   int processing;
 } PyBrotli_Decompressor;
@@ -639,6 +727,8 @@ static PyObject* brotli_Decompressor_new(PyTypeObject* type, PyObject* args,
   if (self == NULL) return NULL;
   self->healthy = 0;
   self->processing = 0;
+  self->dictionary_data = NULL;
+  self->initialized = 0;
 
   self->dec = BrotliDecoderCreateInstance(0, 0, 0);
   if (self->dec == NULL) {
@@ -654,21 +744,39 @@ static PyObject* brotli_Decompressor_new(PyTypeObject* type, PyObject* args,
   return (PyObject*)self;
 }
 
-static int brotli_Decompressor_init(PyBrotli_Decompressor* self, PyObject* args,
-                                    PyObject* keywds) {
-  static const char* kwlist[] = {NULL};
+static BrotliInitResult brotli_Decompressor_configure(
+    PyBrotli_Decompressor* self, PyObject* args, PyObject* keywds) {
+  static const char* kwlist[] = {"dictionary", NULL};
+  PyObject* dictionary = Py_None;
+  PyObject* self_type = (PyObject*)Py_TYPE((PyObject*)self);
 
-  int ok = PyArg_ParseTupleAndKeywords(args, keywds, "|:Decompressor",
-                                       (char**)kwlist);
-
-  assert(self->healthy);
-
-  if (!ok) {
-    self->healthy = 0;
-    return -1;
+  if (self->dictionary_data != NULL) {
+    set_brotli_exception(self_type, kDictionaryReinitError);
+    return kInitRejected;
+  }
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "|$O:Decompressor",
+                                    (char**)kwlist, &dictionary)) {
+    return kInitError;
+  }
+  if (self->initialized && dictionary != Py_None) {
+    set_brotli_exception(self_type, kDictionaryReinitError);
+    return kInitRejected;
+  }
+  if (dictionary != Py_None) {
+    self->dictionary_data = copy_dictionary(dictionary);
+    if (self->dictionary_data == NULL) {
+      return kInitError;
+    }
+    if (!attach_decoder_dictionary(self->dec, self->dictionary_data)) {
+      set_brotli_exception(self_type, kDictionaryError);
+      return kInitError;
+    }
+    if (PyBytes_GET_SIZE(self->dictionary_data) == 0) {
+      Py_CLEAR(self->dictionary_data);
+    }
   }
 
-  return 0;
+  return kInitOk;
 }
 
 static int brotli_decompressor_enter(PyBrotli_Decompressor* self) {
@@ -698,8 +806,23 @@ static void brotli_decompressor_leave(PyBrotli_Decompressor* self) {
   BROTLI_CRITICAL_END;
 }
 
+static int brotli_Decompressor_init(PyBrotli_Decompressor* self, PyObject* args,
+                                    PyObject* keywds) {
+  BrotliInitResult result;
+  if (!brotli_decompressor_enter(self)) return -1;
+  result = brotli_Decompressor_configure(self, args, keywds);
+  BROTLI_CRITICAL_START;
+  if (result == kInitError) self->healthy = 0;
+  if (result == kInitOk) self->initialized = 1;
+  assert(self->processing == 1);
+  self->processing = 0;
+  BROTLI_CRITICAL_END;
+  return result == kInitOk ? 0 : -1;
+}
+
 static void brotli_Decompressor_dealloc(PyBrotli_Decompressor* self) {
   if (self->dec) BrotliDecoderDestroyInstance(self->dec);
+  Py_XDECREF(self->dictionary_data);
   if (self->unconsumed_data) {
     free(self->unconsumed_data);
     self->unconsumed_data = NULL;
@@ -860,7 +983,7 @@ static PyObject* brotli_Decompressor_can_accept_more_data(
 
 static PyObject* brotli_decompress(PyObject* m, PyObject* args,
                                    PyObject* keywds) {
-  static const char* kwlist[] = {"string", NULL};
+  static const char* kwlist[] = {"string", "dictionary", NULL};
 
   BrotliDecoderState* state = NULL;
   BrotliDecoderResult result = BROTLI_DECODER_RESULT_ERROR;
@@ -869,11 +992,14 @@ static PyObject* brotli_decompress(PyObject* m, PyObject* args,
   Buffer buffer;
   PyObject* ret = NULL;
   PyObject* input_object = NULL;
+  PyObject* dictionary = Py_None;
+  PyObject* dictionary_data = NULL;
   Py_buffer input;
   int oom = 0;
 
-  if (!PyArg_ParseTupleAndKeywords(args, keywds, "O|:decompress",
-                                   (char**)kwlist, &input_object)) {
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "O|$O:decompress",
+                                   (char**)kwlist, &input_object,
+                                   &dictionary)) {
     return NULL;
   }
   if (!get_data_view(input_object, &input)) {
@@ -889,6 +1015,14 @@ static PyObject* brotli_decompress(PyObject* m, PyObject* args,
   if (state == NULL) {
     oom = 1;
     goto finally;
+  }
+  if (dictionary != Py_None) {
+    dictionary_data = copy_dictionary(dictionary);
+    if (dictionary_data == NULL) goto finally;
+    if (!attach_decoder_dictionary(state, dictionary_data)) {
+      set_brotli_exception_from_module(m, kDictionaryError);
+      goto finally;
+    }
   }
 
   if (Buffer_Grow(&buffer) < 0) {
@@ -927,6 +1061,7 @@ finally:
   PyBuffer_Release(&input);
   Buffer_Cleanup(&buffer);
   if (state) BrotliDecoderDestroyInstance(state);
+  Py_XDECREF(dictionary_data);
   return ret;
 }
 
