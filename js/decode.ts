@@ -4,8 +4,9 @@
    See file LICENSE for detail or copy at https://opensource.org/licenses/MIT
 */
 
-interface BrotliDecodeOptions {
-  customDictionary: Int8Array|null;
+export interface BrotliDecodeOptions {
+  customDictionary?: Int8Array|null;
+  largeWindow?: boolean;
 }
 
 /* GENERATED CODE BEGIN */
@@ -1955,8 +1956,9 @@ export function brotliDecode(
   s.input = new InputStream(bytes);
   initState(s);
   if (options) {
-    const customDictionary: Int8Array|null = options.customDictionary;
+    const customDictionary: Int8Array|null|undefined = options.customDictionary;
     if (customDictionary) attachDictionaryChunk(s, customDictionary);
+    if (options.largeWindow) enableLargeWindow(s);
   }
   let totalOutput = 0;
   const chunks: Int8Array[] = [];

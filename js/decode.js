@@ -6,7 +6,8 @@
 
 /**
  * @typedef {!Object} Options
- * @property {?Int8Array} customDictionary
+ * @property {?Int8Array=} customDictionary
+ * @property {boolean=} largeWindow
  */
 let Options;
 
@@ -2425,6 +2426,7 @@ let makeBrotliDecode = () => {
       let customDictionary =
           /** @type {?Int8Array} */ (options["customDictionary"]);
       if (customDictionary) attachDictionaryChunk(s, customDictionary);
+      if (options["largeWindow"]) enableLargeWindow(s);
     }
     let /** @type {number} */ totalOutput = 0;
     let /** @type {!Array<!Int8Array>} */ chunks = [];
