@@ -22,7 +22,8 @@ Compressor = _brotli.Compressor
 Decompressor = _brotli.Decompressor
 
 # Compress a byte string.
-def compress(string, mode=MODE_GENERIC, quality=11, lgwin=22, lgblock=0):
+def compress(string, mode=MODE_GENERIC, quality=11, lgwin=22, lgblock=0,
+             *, dictionary=None):
     """Compress a byte string.
 
     Args:
@@ -39,6 +40,8 @@ def compress(string, mode=MODE_GENERIC, quality=11, lgwin=22, lgblock=0):
       lgblock (int, optional): Base 2 logarithm of the maximum input block size.
         Range is 16 to 24. If set to 0, the value will be set based on the
         quality. Defaults to 0.
+      dictionary (bytes-like, optional): A raw prefix dictionary. Give the
+        same dictionary to the decoder. Defaults to None.
 
     Returns:
       The compressed byte string.
@@ -47,7 +50,7 @@ def compress(string, mode=MODE_GENERIC, quality=11, lgwin=22, lgblock=0):
       brotli.error: If arguments are invalid, or compressor fails.
     """
     compressor = Compressor(mode=mode, quality=quality, lgwin=lgwin,
-                            lgblock=lgblock)
+                            lgblock=lgblock, dictionary=dictionary)
     return compressor.process(string) + compressor.finish()
 
 # Decompress a compressed byte string.
