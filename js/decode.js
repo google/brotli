@@ -2072,10 +2072,11 @@ let makeBrotliDecode = () => {
       lookup[1152 + i] = i & 1;
       lookup[1216 + i] = 2 + (i & 1);
     }
+    const /** @type {!Int32Array} */ utfRleRunes = toUtf8Runes(utfRle);
     let /** @type {number} */ offset = 1280;
     for (let /** @type {number} */ k = 0; k < 19; ++k) {
       const /** @type {number} */ value = k & 3;
-      const /** @type {number} */ rep = utfRle.charCodeAt(k) - 32;
+      const /** @type {number} */ rep = utfRleRunes[k] - 32;
       for (let /** @type {number} */ i = 0; i < rep; ++i) {
         lookup[offset++] = value;
       }
