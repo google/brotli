@@ -1597,6 +1597,8 @@ static BROTLI_BOOL ProcessMetadata(
       if (s->remaining_metadata_bytes_ == 0) {
         s->remaining_metadata_bytes_ = BROTLI_UINT32_MAX;
         s->stream_state_ = BROTLI_STREAM_PROCESSING;
+        /* It may point to the end of tiny_buf_; do not append padding there. */
+        s->next_out_ = 0;
         break;
       }
       if (*available_out) {
