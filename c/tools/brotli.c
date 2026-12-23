@@ -702,7 +702,8 @@ static Command ParseParams(Context* params) {
   if (strchr(params->suffix, '/') || strchr(params->suffix, '\\')) {
     return COMMAND_INVALID;
   }
-  if (!params->decompress && params->allow_concatenated) {
+  if (!params->decompress && !params->test_integrity &&
+      params->allow_concatenated) {
     return COMMAND_INVALID;
   }
   if (params->allow_concatenated && params->comment_len) {
