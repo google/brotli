@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
  - build: honor bundled mode when installing man pages
+ - enc: fixed buffer overflow on flush after metadata block at qualities 0 and 1
 
 ## [1.2.0] - 2025-10-27
 

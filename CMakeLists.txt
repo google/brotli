@@ -309,6 +309,13 @@ if (NOT BROTLI_DISABLE_TESTS AND BROTLI_BUILD_TOOLS)
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run-compatibility-test.cmake)
     endif()
   endforeach()
+
+  add_executable(metadata_flush_test tests/metadata_flush_test.c)
+  target_link_libraries(metadata_flush_test brotlienc brotlidec)
+  add_test(NAME "${BROTLI_TEST_PREFIX}metadata_flush"
+    COMMAND ${BROTLI_WRAPPER} $<TARGET_FILE:metadata_flush_test>)
+  set_tests_properties("${BROTLI_TEST_PREFIX}metadata_flush"
+    PROPERTIES ENVIRONMENT "QEMU_LD_PREFIX=${BROTLI_WRAPPER_LD_PREFIX}")
 endif()  # BROTLI_DISABLE_TESTS
 
 # Generate a pkg-config files
