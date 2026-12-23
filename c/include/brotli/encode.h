@@ -356,7 +356,9 @@ typedef struct BrotliEncoderPreparedDictionaryStruct
  */
 BROTLI_ENC_API BrotliEncoderPreparedDictionary*
 BrotliEncoderPrepareDictionary(BrotliSharedDictionaryType type,
-    size_t data_size, const uint8_t data[BROTLI_ARRAY_PARAM(data_size)],
+    size_t data_size,
+    const uint8_t data[BROTLI_ARRAY_PARAM(data_size)]
+        BROTLI_COUNTED_BY(data_size),
     int quality,
     brotli_alloc_func alloc_func, brotli_free_func free_func, void* opaque);
 
@@ -419,9 +421,11 @@ BROTLI_ENC_API size_t BrotliEncoderMaxCompressedSize(size_t input_size);
  */
 BROTLI_ENC_API BROTLI_BOOL BrotliEncoderCompress(
     int quality, int lgwin, BrotliEncoderMode mode, size_t input_size,
-    const uint8_t input_buffer[BROTLI_ARRAY_PARAM(input_size)],
+    const uint8_t input_buffer[BROTLI_ARRAY_PARAM(input_size)]
+        BROTLI_COUNTED_BY(input_size),
     size_t* encoded_size,
-    uint8_t encoded_buffer[BROTLI_ARRAY_PARAM(*encoded_size)]);
+    uint8_t encoded_buffer[BROTLI_ARRAY_PARAM(*encoded_size)]
+        BROTLI_COUNTED_BY(*encoded_size));
 
 /**
  * Compresses input stream to output stream.
@@ -487,8 +491,9 @@ BROTLI_ENC_API BROTLI_BOOL BrotliEncoderCompress(
  */
 BROTLI_ENC_API BROTLI_BOOL BrotliEncoderCompressStream(
     BrotliEncoderState* state, BrotliEncoderOperation op, size_t* available_in,
-    const uint8_t** next_in, size_t* available_out, uint8_t** next_out,
-    size_t* total_out);
+    const uint8_t* BROTLI_COUNTED_BY(*available_in) * next_in,
+    size_t* available_out,
+    uint8_t* BROTLI_COUNTED_BY(*available_out) * next_out, size_t* total_out);
 
 /**
  * Checks if encoder instance reached the final state.
@@ -538,7 +543,7 @@ BROTLI_ENC_API BROTLI_BOOL BrotliEncoderHasMoreOutput(
  *                 out value is never greater than in value, unless it is @c 0
  * @returns pointer to output data
  */
-BROTLI_ENC_API const uint8_t* BrotliEncoderTakeOutput(
+BROTLI_ENC_API const uint8_t* BROTLI_COUNTED_BY(*size) BrotliEncoderTakeOutput(
     BrotliEncoderState* state, size_t* size);
 
 /* Returns the estimated peak memory usage (in bytes) of the BrotliCompress()

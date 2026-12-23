@@ -263,6 +263,19 @@
 #define BROTLI_ARRAY_PARAM(name)
 #endif
 
+/* Optional annotations for Clang's -fbounds-safety extension.
+
+   BROTLI_COUNTED_BY(n) expands to the counted_by attribute only when the
+   compiler is building with -fbounds-safety and
+   BROTLI_ENABLE_BOUNDS_SAFETY_ANNOTATIONS is defined. In every other case it
+   is empty, so the declarations (and the ABI) are unchanged. */
+#if defined(BROTLI_ENABLE_BOUNDS_SAFETY_ANNOTATIONS) && \
+    BROTLI_HAS_FEATURE(bounds_safety)
+#define BROTLI_COUNTED_BY(n) __attribute__((__counted_by__(n)))
+#else
+#define BROTLI_COUNTED_BY(n)
+#endif
+
 /* <<< <<< <<< end of hedley macros. */
 
 #if defined(BROTLI_SHARED_COMPILATION)
