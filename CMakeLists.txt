@@ -309,6 +309,23 @@ if (NOT BROTLI_DISABLE_TESTS AND BROTLI_BUILD_TOOLS)
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run-compatibility-test.cmake)
     endif()
   endforeach()
+
+  if (NOT BROTLI_BUNDLED_MODE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/static_dict_test.c")
+    add_executable(brotli_static_dict_test
+      tests/static_dict_test.c
+      ${BROTLI_COMMON_SOURCES}
+      ${BROTLI_DEC_SOURCES}
+      ${BROTLI_ENC_SOURCES})
+    target_compile_definitions(brotli_static_dict_test PRIVATE BROTLI_EXPERIMENTAL)
+    target_link_libraries(brotli_static_dict_test ${LIBM_LIBRARY})
+    set_target_properties(brotli_static_dict_test PROPERTIES MACOSX_BUNDLE OFF)
+    add_test(NAME "${BROTLI_TEST_PREFIX}brotli_static_dict_test"
+      COMMAND ${BROTLI_WRAPPER} $<TARGET_FILE:brotli_static_dict_test>)
+    if (BROTLI_WRAPPER_LD_PREFIX)
+      set_tests_properties("${BROTLI_TEST_PREFIX}brotli_static_dict_test"
+        PROPERTIES ENVIRONMENT "QEMU_LD_PREFIX=${BROTLI_WRAPPER_LD_PREFIX}")
+    endif()
+  endif()
 endif()  # BROTLI_DISABLE_TESTS
 
 # Generate a pkg-config files

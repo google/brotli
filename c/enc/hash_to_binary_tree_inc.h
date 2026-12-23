@@ -246,10 +246,11 @@ static BROTLI_INLINE size_t FN(FindAllMatches)(
   }
   {
     size_t minlen = BROTLI_MAX(size_t, 4, best_len + 1);
-    if (BrotliFindAllStaticDictionaryMatches(dictionary,
-        &data[cur_ix_masked], minlen, max_length, &dict_matches[0])) {
-      size_t maxlen = BROTLI_MIN(
-          size_t, BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN, max_length);
+    size_t maxlen =
+        BROTLI_MIN(size_t, BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN, max_length);
+    if (minlen <= maxlen && BrotliFindAllStaticDictionaryMatches(
+                                dictionary, &data[cur_ix_masked], minlen,
+                                maxlen, &dict_matches[0])) {
       size_t l;
       for (l = minlen; l <= maxlen; ++l) {
         uint32_t dict_id = dict_matches[l];
