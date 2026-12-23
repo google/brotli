@@ -22,9 +22,9 @@ static BROTLI_INLINE size_t FN(StoreLookahead)(void) { return 8; }
 /* HashBytes is the function that chooses the bucket to place
    the address in. The HashLongestMatch and HashLongestMatchQuickly
    classes have separate, different implementations of hashing. */
-static uint32_t FN(HashBytes)(const uint8_t* data) {
-  const uint64_t h = ((BROTLI_UNALIGNED_LOAD64LE(data) << (64 - 8 * HASH_LEN)) *
-                      kHashMul64);
+static BROTLI_INLINE uint32_t FN(HashBytes)(const uint8_t* data) {
+  const uint64_t kHashMul = kHashMul64 << (64 - 8 * HASH_LEN);
+  const uint64_t h = BROTLI_UNALIGNED_LOAD64LE(data) * kHashMul;
   /* The higher bits contain more mixture from the multiplication,
      so we take our results from there. */
   return (uint32_t)(h >> (64 - BUCKET_BITS));
@@ -136,6 +136,33 @@ static BROTLI_INLINE void FN(PrepareDistanceCache)(
   BROTLI_UNUSED(distance_cache);
 }
 
+static BROTLI_INLINE size_t FN(MatchLenFrom4)(
+    const uint8_t* prev_p, const uint8_t* cur_p,
+    uint64_t cur64, uint32_t first4, size_t max_length) {
+#if defined(BROTLI_TZCNT64) && BROTLI_64_BITS && BROTLI_LITTLE_ENDIAN
+  BROTLI_UNUSED(first4);
+  if (BROTLI_PREDICT_TRUE(max_length >= 8)) {
+    const uint64_t diff = BROTLI_UNALIGNED_LOAD64LE(prev_p) ^ cur64;
+    if ((uint32_t)diff != 0) {
+      return 0;
+    }
+    if (diff != 0) {
+      return (size_t)BROTLI_TZCNT64(diff) >> 3;
+    }
+    return 8u + FindMatchLengthWithLimit(
+        prev_p + 8, cur_p + 8, max_length - 8u);
+  }
+#else
+  BROTLI_UNUSED(cur64);
+#endif
+  if (BROTLI_PREDICT_TRUE(max_length >= 4) &&
+      BrotliUnalignedRead32(prev_p) == first4) {
+    return 4u + FindMatchLengthWithLimit(
+        prev_p + 4, cur_p + 4, max_length - 4u);
+  }
+  return 0;
+}
+
 /* Find a longest backward match of &data[cur_ix & ring_buffer_mask]
    up to the length of max_length and stores the position cur_ix in the
    hash table.
@@ -152,26 +179,33 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
     const size_t cur_ix, const size_t max_length, const size_t max_backward,
     const size_t dictionary_distance, const size_t max_distance,
     HasherSearchResult* BROTLI_RESTRICT out) {
+  const uint64_t kHashMul = kHashMul64 << (64 - 8 * HASH_LEN);
   uint32_t* BROTLI_RESTRICT buckets = self->buckets_;
   const size_t best_len_in = out->len;
   const size_t cur_ix_masked = cur_ix & ring_buffer_mask;
-  /* TODO: compare 4 bytes at once (and set the minimum best len to 4) */
-  int compare_char = data[cur_ix_masked + best_len_in];
-  size_t key = FN(HashBytes)(&data[cur_ix_masked]);
-  size_t key_out;
+  const uint8_t* BROTLI_RESTRICT cur_data = &data[cur_ix_masked];
+  const uint64_t cur64 = BROTLI_UNALIGNED_LOAD64LE(cur_data);
+#if BROTLI_LITTLE_ENDIAN
+  const uint32_t first4 = (uint32_t)cur64;
+#else
+  const uint32_t first4 = BrotliUnalignedRead32(cur_data);
+#endif
+  uint8_t compare_char = cur_data[best_len_in];
+  size_t key = (size_t)((cur64 * kHashMul) >> (64 - BUCKET_BITS));
   score_t min_score = out->score;
   score_t best_score = out->score;
   size_t best_len = best_len_in;
   size_t cached_backward = (size_t)distance_cache[0];
-  size_t prev_ix = cur_ix - cached_backward;
+  const size_t safe_max_bwd = BROTLI_MIN(size_t, cur_ix, max_backward);
+  size_t prev_ix;
 
   out->len_code_delta = 0;
-  if (prev_ix < cur_ix && cached_backward <= max_backward) {
-    prev_ix &= (uint32_t)ring_buffer_mask;
+  if ((cached_backward - 1u) < safe_max_bwd) {
+    prev_ix = (cur_ix - cached_backward) & ring_buffer_mask;
     if (compare_char == data[prev_ix + best_len]) {
-      const size_t len = FindMatchLengthWithLimit(
-          &data[prev_ix], &data[cur_ix_masked], max_length);
-      if (len >= 4) {
+      const size_t len = FN(MatchLenFrom4)(
+          &data[prev_ix], cur_data, cur64, first4, max_length);
+      if (len != 0) {
         const score_t score = BackwardReferenceScoreUsingLastDistance(len);
         if (best_score < score) {
           out->len = len;
@@ -183,7 +217,7 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
           } else {
             best_len = len;
             best_score = score;
-            compare_char = data[cur_ix_masked + len];
+            compare_char = cur_data[len];
           }
         }
       }
@@ -196,17 +230,16 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
     prev_ix = buckets[key];
     buckets[key] = (uint32_t)cur_ix;
     backward = cur_ix - prev_ix;
-    prev_ix &= (uint32_t)ring_buffer_mask;
+    prev_ix &= ring_buffer_mask;
     if (compare_char != data[prev_ix + best_len_in]) {
       return;
     }
-    if (BROTLI_PREDICT_FALSE(backward == 0 || backward > max_backward)) {
+    if (BROTLI_PREDICT_FALSE((backward - 1u) >= max_backward)) {
       return;
     }
-    len = FindMatchLengthWithLimit(&data[prev_ix],
-                                   &data[cur_ix_masked],
-                                   max_length);
-    if (len >= 4) {
+    len = FN(MatchLenFrom4)(
+        &data[prev_ix], cur_data, cur64, first4, max_length);
+    if (len != 0) {
       const score_t score = BackwardReferenceScore(len, backward);
       if (best_score < score) {
         out->len = len;
@@ -216,47 +249,41 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
       }
     }
   } else {
-    size_t keys[BUCKET_SWEEP];
     size_t i;
-    for (i = 0; i < BUCKET_SWEEP; ++i) {
-      keys[i] = (key + (i << 3)) & BUCKET_MASK;
-    }
-    key_out = keys[(cur_ix & BUCKET_SWEEP_MASK) >> 3];
     for (i = 0; i < BUCKET_SWEEP; ++i) {
       size_t len;
       size_t backward;
-      prev_ix = buckets[keys[i]];
+      prev_ix = buckets[(key + (i << 3)) & BUCKET_MASK];
       backward = cur_ix - prev_ix;
-      prev_ix &= (uint32_t)ring_buffer_mask;
+      prev_ix &= ring_buffer_mask;
       if (compare_char != data[prev_ix + best_len]) {
         continue;
       }
-      if (BROTLI_PREDICT_FALSE(backward == 0 || backward > max_backward)) {
+      if (BROTLI_PREDICT_FALSE((backward - 1u) >= max_backward)) {
         continue;
       }
-      len = FindMatchLengthWithLimit(&data[prev_ix],
-                                     &data[cur_ix_masked],
-                                     max_length);
-      if (len >= 4) {
+      len = FN(MatchLenFrom4)(
+          &data[prev_ix], cur_data, cur64, first4, max_length);
+      if (len != 0) {
         const score_t score = BackwardReferenceScore(len, backward);
         if (best_score < score) {
           best_len = len;
           out->len = len;
-          compare_char = data[cur_ix_masked + len];
+          compare_char = cur_data[len];
           best_score = score;
           out->score = score;
           out->distance = backward;
         }
       }
     }
+    buckets[(key + (cur_ix & BUCKET_SWEEP_MASK)) & BUCKET_MASK] =
+        (uint32_t)cur_ix;
   }
-  if (USE_DICTIONARY && min_score == out->score) {
+  if (USE_DICTIONARY && min_score == out->score &&
+      self->common->dict_num_matches >= (self->common->dict_num_lookups >> 7)) {
     SearchInStaticDictionary(dictionary,
-        self->common, &data[cur_ix_masked], max_length, dictionary_distance,
+        self->common, cur_data, max_length, dictionary_distance,
         max_distance, out, BROTLI_TRUE);
-  }
-  if (BUCKET_SWEEP != 1) {
-    buckets[key_out] = (uint32_t)cur_ix;
   }
 }
 

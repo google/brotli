@@ -5,10 +5,13 @@ BROTLI_INTERNAL extern const BROTLI_MODEL("small") uint8_t kIsBase64[256];
 
 #define HistogramType FN(Histogram)
 
-static void FN(BuildAndStoreEntropyCodes)(
-    MemoryManager* m, BlockEncoder* self, const HistogramType* histograms,
-    const size_t histograms_size, const size_t alphabet_size, HuffmanTree* tree,
-    const uint8_t* is_base64_histogram, size_t* storage_ix, uint8_t* storage) {
+static BROTLI_INLINE void FN(BuildAndStoreEntropyCodes)(
+    MemoryManager* m, BlockEncoder* BROTLI_RESTRICT self,
+    const HistogramType* BROTLI_RESTRICT histograms,
+    const size_t histograms_size, const size_t alphabet_size,
+    HuffmanTree* BROTLI_RESTRICT tree,
+    const uint8_t* BROTLI_RESTRICT is_base64_histogram,
+    size_t* BROTLI_RESTRICT storage_ix, uint8_t* BROTLI_RESTRICT storage) {
   const size_t table_size = histograms_size * self->histogram_length_;
   self->depths_ = BROTLI_ALLOC(m, uint8_t, table_size);
   self->bits_ = BROTLI_ALLOC(m, uint16_t, table_size);
@@ -30,6 +33,9 @@ static void FN(BuildAndStoreEntropyCodes)(
         }
         if (all_base64) {
           memset(&self->depths_[ix], 0, 256);
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
           for (k = 0; k < 256; ++k) {
             if (kIsBase64[k]) {
               self->depths_[ix + k] = 6;
