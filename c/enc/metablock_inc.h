@@ -95,7 +95,7 @@ static void FN(BlockSplitterFinishBlock)(
     /* Create first block. */
     split->lengths[0] = (uint32_t)self->block_size_;
     split->types[0] = 0;
-    last_entropy[0] =
+    last_entropy[0] = (histograms[0].total_count_ == 0) ? 0.0 :
         BrotliBitsEntropy(histograms[0].data_, self->alphabet_size_);
     last_entropy[1] = last_entropy[0];
     ++self->num_blocks_;
@@ -105,19 +105,34 @@ static void FN(BlockSplitterFinishBlock)(
       FN(HistogramClear)(&histograms[self->curr_histogram_ix_]);
     self->block_size_ = 0;
   } else if (self->block_size_ > 0) {
-    double entropy = BrotliBitsEntropy(
-        histograms[self->curr_histogram_ix_].data_, self->alphabet_size_);
+    const HistogramType* curr_histo = &histograms[self->curr_histogram_ix_];
+    double entropy = (curr_histo->total_count_ == 0) ? 0.0 :
+        BrotliBitsEntropy(curr_histo->data_, self->alphabet_size_);
     double combined_entropy[2];
     double diff[2];
-    size_t j;
-    for (j = 0; j < 2; ++j) {
-      size_t last_histogram_ix = self->last_histogram_ix_[j];
-      self->combined_histo[j] = histograms[self->curr_histogram_ix_];
-      FN(HistogramAddHistogram)(&self->combined_histo[j],
-          &histograms[last_histogram_ix]);
-      combined_entropy[j] = BrotliBitsEntropy(
-          &self->combined_histo[j].data_[0], self->alphabet_size_);
-      diff[j] = combined_entropy[j] - entropy - last_entropy[j];
+    size_t last_ix0 = self->last_histogram_ix_[0];
+    size_t last_ix1 = self->last_histogram_ix_[1];
+    if (curr_histo->total_count_ == 0) {
+      combined_entropy[0] = last_entropy[0];
+      combined_entropy[1] = last_entropy[1];
+      diff[0] = 0.0;
+      diff[1] = 0.0;
+    } else {
+      combined_entropy[0] = (histograms[last_ix0].total_count_ == 0) ? entropy :
+          CombineAndBitsEntropy(curr_histo->data_, histograms[last_ix0].data_,
+                                self->combined_histo[0].data_,
+                                self->alphabet_size_);
+      diff[0] = combined_entropy[0] - entropy - last_entropy[0];
+      if (last_ix1 == last_ix0) {
+        combined_entropy[1] = combined_entropy[0];
+      } else if (histograms[last_ix1].total_count_ == 0) {
+        combined_entropy[1] = entropy;
+      } else {
+        combined_entropy[1] = CombineAndBitsEntropy(
+            curr_histo->data_, histograms[last_ix1].data_,
+            self->combined_histo[0].data_, self->alphabet_size_);
+      }
+      diff[1] = combined_entropy[1] - entropy - last_entropy[1];
     }
 
     if (split->num_types < BROTLI_MAX_NUMBER_OF_BLOCK_TYPES &&
@@ -143,24 +158,30 @@ static void FN(BlockSplitterFinishBlock)(
       split->lengths[self->num_blocks_] = (uint32_t)self->block_size_;
       split->types[self->num_blocks_] = split->types[self->num_blocks_ - 2];
       BROTLI_SWAP(size_t, self->last_histogram_ix_, 0, 1);
-      histograms[self->last_histogram_ix_[0]] = self->combined_histo[1];
+      if (curr_histo->total_count_ != 0) {
+        FN(HistogramAddHistogram)(&histograms[self->last_histogram_ix_[0]],
+                                  curr_histo);
+        FN(HistogramClear)(&histograms[self->curr_histogram_ix_]);
+      }
       last_entropy[1] = last_entropy[0];
       last_entropy[0] = combined_entropy[1];
       ++self->num_blocks_;
       self->block_size_ = 0;
-      FN(HistogramClear)(&histograms[self->curr_histogram_ix_]);
       self->merge_last_count_ = 0;
       self->target_block_size_ = self->min_block_size_;
     } else {
       /* Combine this block with last block. */
       split->lengths[self->num_blocks_ - 1] += (uint32_t)self->block_size_;
-      histograms[self->last_histogram_ix_[0]] = self->combined_histo[0];
+      if (curr_histo->total_count_ != 0) {
+        FN(HistogramAddHistogram)(&histograms[self->last_histogram_ix_[0]],
+                                  curr_histo);
+        FN(HistogramClear)(&histograms[self->curr_histogram_ix_]);
+      }
       last_entropy[0] = combined_entropy[0];
       if (split->num_types == 1) {
         last_entropy[1] = last_entropy[0];
       }
       self->block_size_ = 0;
-      FN(HistogramClear)(&histograms[self->curr_histogram_ix_]);
       if (++self->merge_last_count_ > 1) {
         self->target_block_size_ += self->min_block_size_;
       }
@@ -172,14 +193,14 @@ static void FN(BlockSplitterFinishBlock)(
   }
 }
 
-/* Adds the next symbol to the current histogram. When the current histogram
-   reaches the target size, decides on merging the block. */
-static void FN(BlockSplitterAddSymbol)(FN(BlockSplitter)* self, size_t symbol) {
+#if defined(METABLOCK_NEED_ADD_SYMBOL)
+static BROTLI_INLINE void FN(BlockSplitterAddSymbol)(
+    FN(BlockSplitter)* self, size_t symbol) {
   FN(HistogramAdd)(&self->histograms_[self->curr_histogram_ix_], symbol);
-  ++self->block_size_;
-  if (self->block_size_ == self->target_block_size_) {
+  if (BROTLI_PREDICT_FALSE(++self->block_size_ == self->target_block_size_)) {
     FN(BlockSplitterFinishBlock)(self, /* is_final = */ BROTLI_FALSE);
   }
 }
+#endif
 
 #undef HistogramType
