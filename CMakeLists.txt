@@ -309,6 +309,13 @@ if (NOT BROTLI_DISABLE_TESTS AND BROTLI_BUILD_TOOLS)
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run-compatibility-test.cmake)
     endif()
   endforeach()
+
+  add_executable(max_compressed_size_test tests/max_compressed_size_test.c)
+  target_link_libraries(max_compressed_size_test brotlienc)
+  add_test(NAME "${BROTLI_TEST_PREFIX}max_compressed_size"
+    COMMAND ${BROTLI_WRAPPER} $<TARGET_FILE:max_compressed_size_test>)
+  set_tests_properties("${BROTLI_TEST_PREFIX}max_compressed_size"
+    PROPERTIES ENVIRONMENT "QEMU_LD_PREFIX=${BROTLI_WRAPPER_LD_PREFIX}")
 endif()  # BROTLI_DISABLE_TESTS
 
 # Generate a pkg-config files

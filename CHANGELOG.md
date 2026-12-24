@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
  - build: honor bundled mode when installing man pages
+ - encoder: `BrotliEncoderMaxCompressedSize` was 1 byte too small for streams
+            with `BROTLI_PARAM_STREAM_OFFSET`
 
 ## [1.2.0] - 2025-10-27
 

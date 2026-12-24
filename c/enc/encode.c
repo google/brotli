@@ -1261,9 +1261,12 @@ static size_t WriteMetadataHeader(
 }
 
 size_t BrotliEncoderMaxCompressedSize(size_t input_size) {
-  /* [window bits / empty metadata] + N * [uncompressed] + [last empty] */
+  /* [window bits / empty metadata] + N * [uncompressed] + [last empty]
+     When BROTLI_PARAM_STREAM_OFFSET is set, there are no window bits, but the
+     first 2 bytes go to a separate uncompressed metablock with a 3 byte
+     header; so the first term is 3 bytes, not 2. */
   size_t num_large_blocks = input_size >> 14;
-  size_t overhead = 2 + (4 * num_large_blocks) + 3 + 1;
+  size_t overhead = 3 + (4 * num_large_blocks) + 3 + 1;
   size_t result = input_size + overhead;
   if (input_size == 0) return 2;
   return (result < input_size) ? 0 : result;
