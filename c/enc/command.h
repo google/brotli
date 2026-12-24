@@ -27,12 +27,18 @@ uint32_t kBrotliCopyBase[BROTLI_NUM_INS_COPY_CODES];
 BROTLI_INTERNAL extern const BROTLI_MODEL("small")
 uint32_t kBrotliCopyExtra[BROTLI_NUM_INS_COPY_CODES];
 
+#define BROTLI_INS_CODE_TABLE_SIZE 130
+#define BROTLI_COPY_CODE_TABLE_SIZE 134
+
+/* Lookup tables for the insert and copy length codes of short lengths. */
+BROTLI_INTERNAL extern const BROTLI_MODEL("small")
+uint8_t kBrotliInsCodeTable[BROTLI_INS_CODE_TABLE_SIZE];
+BROTLI_INTERNAL extern const BROTLI_MODEL("small")
+uint16_t kBrotliCopyCodeTable[BROTLI_COPY_CODE_TABLE_SIZE];
+
 static BROTLI_INLINE uint16_t GetInsertLengthCode(size_t insertlen) {
-  if (insertlen < 6) {
-    return (uint16_t)insertlen;
-  } else if (insertlen < 130) {
-    uint32_t nbits = Log2FloorNonZero(insertlen - 2) - 1u;
-    return (uint16_t)((nbits << 1) + ((insertlen - 2) >> nbits) + 2);
+  if (insertlen < BROTLI_INS_CODE_TABLE_SIZE) {
+    return kBrotliInsCodeTable[insertlen];
   } else if (insertlen < 2114) {
     return (uint16_t)(Log2FloorNonZero(insertlen - 66) + 10);
   } else if (insertlen < 6210) {
@@ -45,11 +51,8 @@ static BROTLI_INLINE uint16_t GetInsertLengthCode(size_t insertlen) {
 }
 
 static BROTLI_INLINE uint16_t GetCopyLengthCode(size_t copylen) {
-  if (copylen < 10) {
-    return (uint16_t)(copylen - 2);
-  } else if (copylen < 134) {
-    uint32_t nbits = Log2FloorNonZero(copylen - 6) - 1u;
-    return (uint16_t)((nbits << 1) + ((copylen - 6) >> nbits) + 4);
+  if (copylen < BROTLI_COPY_CODE_TABLE_SIZE) {
+    return kBrotliCopyCodeTable[copylen];
   } else if (copylen < 2118) {
     return (uint16_t)(Log2FloorNonZero(copylen - 70) + 12);
   } else {
