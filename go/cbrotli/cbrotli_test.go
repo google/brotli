@@ -418,3 +418,51 @@ func TestEncodeDecodeWithDictionary(t *testing.T) {
 			decoded, want)
 	}
 }
+
+func TestEncoderStreamOffset(t *testing.T) {
+	// Test that separately encoded parts concatenate into one stream.
+	parts := []string{"<html><body>", "Hello world", "</body></html>"}
+	out := bytes.Buffer{}
+	input := bytes.Buffer{}
+	for i, part := range parts {
+		e := cbrotli.NewWriter(&out, cbrotli.WriterOptions{
+			Quality:      11,
+			LGWin:        22,
+			StreamOffset: input.Len(),
+		})
+		if _, err := e.Write([]byte(part)); err != nil {
+			t.Fatalf("Write(): %v", err)
+		}
+		if i == len(parts)-1 {
+			if err := e.Close(); err != nil {
+				t.Fatalf("Close(): %v", err)
+			}
+		} else {
+			if err := e.Flush(); err != nil {
+				t.Fatalf("Flush(): %v", err)
+			}
+		}
+		input.Write([]byte(part))
+	}
+	if err := checkCompressedData(out.Bytes(), input.Bytes()); err != nil {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestEncoderStreamOffsetOutOfRange(t *testing.T) {
+	offsets := []int64{-1, math.MaxUint32 + 1}
+	for _, offset := range offsets {
+		if int64(int(offset)) != offset {
+			continue // Not representable in int on this platform.
+		}
+		out := bytes.Buffer{}
+		e := cbrotli.NewWriter(&out, cbrotli.WriterOptions{
+			Quality:      5,
+			StreamOffset: int(offset),
+		})
+		if _, err := e.Write([]byte("hello")); err == nil {
+			t.Errorf("StreamOffset %d: Write() succeeded, want error", offset)
+		}
+		e.Close()
+	}
+}
