@@ -370,6 +370,9 @@ BROTLI_ENC_API void BrotliEncoderDestroyPreparedDictionary(
  * dictionaries and/or max 1 serialized dictionary with custom words can be
  * attached.
  *
+ * @note Dictionaries must be attached before the first call to
+ * ::BrotliEncoderCompressStream.
+ *
  * @returns ::BROTLI_FALSE in case of error
  * @returns ::BROTLI_TRUE otherwise
  */

@@ -1840,10 +1840,12 @@ void BROTLI_COLD BrotliEncoderDestroyPreparedDictionary(
 BROTLI_BOOL BROTLI_COLD BrotliEncoderAttachPreparedDictionary(
     BrotliEncoderState* state,
     const BrotliEncoderPreparedDictionary* dictionary) {
-  /* First field of dictionary structs */
   const BrotliEncoderPreparedDictionary* dict = dictionary;
-  uint32_t magic = *((const uint32_t*)dict);
+  uint32_t magic;
   SharedEncoderDictionary* current = NULL;
+  if (state->is_initialized_) return BROTLI_FALSE;
+  /* First field of dictionary structs. */
+  magic = *((const uint32_t*)dict);
   if (magic == kManagedDictionaryMagic) {
     /* Unwrap managed dictionary. */
     ManagedDictionary* managed_dictionary = (ManagedDictionary*)dict;
@@ -1873,7 +1875,6 @@ BROTLI_BOOL BROTLI_COLD BrotliEncoderAttachPreparedDictionary(
         attached->contextual.dict[0]->hash_table_lengths ==
         kStaticDictionaryHashLengths;
     size_t i;
-    if (state->is_initialized_) return BROTLI_FALSE;
     current->max_quality =
         BROTLI_MIN(int, current->max_quality, attached->max_quality);
     for (i = 0; i < attached->compound.num_chunks; i++) {
