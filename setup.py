@@ -311,6 +311,8 @@ else:
       sources=sources,
       depends=headers,
       include_dirs=["c/include", "c"],
+      # Let Python report encoder allocation failures instead of exiting.
+      define_macros=[("BROTLI_ENCODER_CLEANUP_ON_OOM", "1")],
   )
   EXT_MODULES = [brotli_extension]
 
