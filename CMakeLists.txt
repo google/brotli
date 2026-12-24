@@ -260,6 +260,20 @@ if (NOT BROTLI_DISABLE_TESTS AND BROTLI_BUILD_TOOLS)
   include(CTest)
   enable_testing()
 
+  if (BUILD_TESTING)
+    add_executable(brotli_custom_dictionary_lut_test
+      tests/custom_dictionary_lut_test.c)
+    target_link_libraries(brotli_custom_dictionary_lut_test brotlienc brotlidec)
+    add_test(NAME "${BROTLI_TEST_PREFIX}custom_dictionary_lut"
+      COMMAND ${BROTLI_WRAPPER} $<TARGET_FILE:brotli_custom_dictionary_lut_test>)
+    set_tests_properties("${BROTLI_TEST_PREFIX}custom_dictionary_lut"
+      PROPERTIES SKIP_RETURN_CODE 77)
+    if (BROTLI_WRAPPER_LD_PREFIX)
+      set_tests_properties("${BROTLI_TEST_PREFIX}custom_dictionary_lut"
+        PROPERTIES ENVIRONMENT "QEMU_LD_PREFIX=${BROTLI_WRAPPER_LD_PREFIX}")
+    endif()
+  endif()
+
   set(ROUNDTRIP_INPUTS
     tests/testdata/alice29.txt
     tests/testdata/asyoulik.txt

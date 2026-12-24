@@ -52,6 +52,7 @@ static void InitEncoderDictionary(BrotliEncoderDictionary* dict) {
   dict->hash_table_lengths = kStaticDictionaryHashLengths;
   dict->buckets = kStaticDictionaryBuckets;
   dict->dict_words = kStaticDictionaryWords;
+  dict->buckets32 = 0;
 
   dict->cutoffTransformsCount = kCutoffTransformsCount;
   dict->cutoffTransforms = kCutoffTransforms;
@@ -219,7 +220,7 @@ static BROTLI_BOOL BuildDictionaryLut(MemoryManager* m,
     BrotliEncoderDictionary* dict) {
   uint32_t i;
   DictWord* dict_words;
-  uint16_t* buckets;
+  uint32_t* buckets;
   DictWord** words_by_hash;
   size_t* words_by_hash_size;
   size_t* words_by_hash_capacity;
@@ -329,13 +330,13 @@ static BROTLI_BOOL BuildDictionaryLut(MemoryManager* m,
 
   dict_words = (DictWord*)BrotliAllocate(m,
       sizeof(*dict->dict_words) * (total + 1));
-  buckets = (uint16_t*)BrotliAllocate(m,
-      sizeof(*dict->buckets) * NUM_HASH_BUCKETS);
+  buckets = (uint32_t*)BrotliAllocate(m,
+      sizeof(*dict->buckets_data_) * NUM_HASH_BUCKETS);
   if (BROTLI_IS_OOM(m)) return BROTLI_FALSE;
   dict->dict_words_alloc_size_ = total + 1;
   dict->dict_words = dict->dict_words_data_ = dict_words;
   dict->buckets_alloc_size_ = NUM_HASH_BUCKETS;
-  dict->buckets = dict->buckets_data_ = buckets;
+  dict->buckets32 = dict->buckets_data_ = buckets;
 
   /* Unused; makes offsets start from 1. */
   dict_words[0] = MakeDictWord(0, 0, 0);
@@ -343,7 +344,7 @@ static BROTLI_BOOL BuildDictionaryLut(MemoryManager* m,
   for (i = 0; i < NUM_HASH_BUCKETS; ++i) {
     size_t num_words = words_by_hash_size[i];
     if (num_words > 0) {
-      buckets[i] = (uint16_t)(total);
+      buckets[i] = (uint32_t)total;
       memcpy(&dict_words[total], &words_by_hash[i][0],
           sizeof(dict_words[0]) * num_words);
       total += num_words;
