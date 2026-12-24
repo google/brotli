@@ -25,8 +25,7 @@ hi = []
 is_skip = True
 skip_flip_offset = 36
 cntr = skip_flip_offset
-for b in data:
-  value = ord(b)
+for value in data:
   low.append(chr(value & 0x7F))
   if is_skip:
     if value < 0x80:
