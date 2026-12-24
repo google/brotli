@@ -26,7 +26,8 @@ Brotli is open-sourced under the MIT License, see the LICENSE file.
 
 In most Linux distributions, installing `brotli` is just a matter of using
 the package management system. For example in Debian-based distributions:
-`apt install brotli` will install `brotli`. On MacOS, you can use
+`apt install brotli` will install `brotli`. On openSUSE:
+`zypper install brotli` will install `brotli`. On MacOS, you can use
 [Homebrew](https://brew.sh/): `brew install brotli`.
 
 [![brotli packaging status](https://repology.org/badge/vertical-allrepos/brotli.svg?exclude_unsupported=1&columns=3&exclude_sources=modules,site&header=brotli%20packaging%20status)](https://repology.org/project/brotli/versions)
