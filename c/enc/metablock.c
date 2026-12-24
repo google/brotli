@@ -21,6 +21,9 @@
 #include "common/constants.h"
 #include "common/context.h"
 #include "common/platform.h"
+#if defined(BROTLI_GOOGLE_HWY)
+#include "hwy_google.h"
+#endif
 
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
@@ -231,7 +234,8 @@ static BROTLI_BOOL ComputeDistanceCost(const Command* cmds,
                                        const BrotliDistanceParams* orig_params,
                                        const BrotliDistanceParams* new_params,
                                        double* cost,
-                                       HistogramDistance* tmp) {
+                                       HistogramDistance* tmp,
+                                       BROTLI_BOOL use_hwy) {
   size_t i;
   BROTLI_BOOL equal_params = BROTLI_FALSE;
   uint16_t dist_prefix;
@@ -266,7 +270,16 @@ static BROTLI_BOOL ComputeDistanceCost(const Command* cmds,
     }
   }
 
+#if defined(BROTLI_GOOGLE_HWY)
+  *cost = (use_hwy ? BrotliPopulationCostHwy(
+                         tmp->data_, HistogramDataSizeDistance(),
+                         tmp->total_count_)
+                   : BrotliPopulationCostDistance(tmp)) +
+          extra_bits;
+#else
+  BROTLI_UNUSED(use_hwy);
   *cost = BrotliPopulationCostDistance(tmp) + extra_bits;
+#endif
   return BROTLI_TRUE;
 }
 
@@ -309,7 +322,8 @@ void BrotliBuildMetaBlock(MemoryManager* m, const uint8_t* ringbuffer,
         check_orig = BROTLI_FALSE;
       }
       skip = !ComputeDistanceCost(
-          cmds, num_commands, &orig_params, &new_params, &dist_cost, tmp);
+          cmds, num_commands, &orig_params, &new_params, &dist_cost, tmp,
+          params->use_hwy);
       if (skip || (dist_cost > best_dist_cost)) {
         break;
       }
@@ -322,7 +336,7 @@ void BrotliBuildMetaBlock(MemoryManager* m, const uint8_t* ringbuffer,
   if (check_orig) {
     double dist_cost;
     ComputeDistanceCost(cmds, num_commands, &orig_params, &orig_params,
-                        &dist_cost, tmp);
+                        &dist_cost, tmp, params->use_hwy);
     if (dist_cost < best_dist_cost) {
       /* NB: currently unused; uncomment when more param tuning is added. */
       /* best_dist_cost = dist_cost; */
@@ -391,7 +405,7 @@ void BrotliBuildMetaBlock(MemoryManager* m, const uint8_t* ringbuffer,
 
   BrotliClusterHistogramsLiteral(m, literal_histograms, literal_histograms_size,
       kMaxNumberOfHistograms, mb->literal_histograms,
-      &mb->literal_histograms_size, mb->literal_context_map);
+      &mb->literal_histograms_size, mb->literal_context_map, params->use_hwy);
   if (BROTLI_IS_OOM(m)) return;
   BROTLI_FREE(m, literal_histograms);
 
@@ -440,7 +454,7 @@ void BrotliBuildMetaBlock(MemoryManager* m, const uint8_t* ringbuffer,
                                   kMaxNumberOfHistograms,
                                   mb->distance_histograms,
                                   &mb->distance_histograms_size,
-                                  mb->distance_context_map);
+                                  mb->distance_context_map, params->use_hwy);
   if (BROTLI_IS_OOM(m)) return;
   BROTLI_FREE(m, distance_histograms);
 }

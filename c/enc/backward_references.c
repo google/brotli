@@ -17,6 +17,9 @@
 #include "hash.h"
 #include "params.h"
 #include "quality.h"  /* IWYU pragma: keep for inc */
+#if defined(BROTLI_GOOGLE_HWY)
+#include "hwy_google.h"
+#endif
 
 BROTLI_INTERNAL const BROTLI_MODEL("small")
     uint8_t kIsBase64[256] = {
@@ -292,6 +295,43 @@ void BrotliCreateBackwardReferences(size_t num_bytes,
     ContextLut literal_context_lut, const BrotliEncoderParams* params,
     Hasher* hasher, int* dist_cache, size_t* last_insert_len,
     Command* commands, size_t* num_commands, size_t* num_literals) {
+#if defined(BROTLI_MAX_SIMD_QUALITY) && defined(BROTLI_GOOGLE_HWY)
+  if (params->use_hwy) {
+    if (params->dictionary.compound.num_chunks != 0) {
+      switch (params->hasher.type) {
+#define CASE_HWY_(N)                                                      \
+        case N:                                                           \
+          BrotliCreateBackwardReferencesDH ## N ## Hwy(num_bytes,         \
+              position, ringbuffer, ringbuffer_mask,                      \
+              literal_context_lut, params, hasher, dist_cache,            \
+              last_insert_len, commands, num_commands, num_literals);     \
+          return;
+        CASE_HWY_(58)
+        CASE_HWY_(59)
+        CASE_HWY_(68)
+#undef CASE_HWY_
+        default:
+          break;
+      }
+    } else {
+      switch (params->hasher.type) {
+#define CASE_HWY_(N)                                                      \
+        case N:                                                           \
+          BrotliCreateBackwardReferencesNH ## N ## Hwy(num_bytes,         \
+              position, ringbuffer, ringbuffer_mask,                      \
+              literal_context_lut, params, hasher, dist_cache,            \
+              last_insert_len, commands, num_commands, num_literals);     \
+          return;
+        CASE_HWY_(58)
+        CASE_HWY_(59)
+        CASE_HWY_(68)
+#undef CASE_HWY_
+        default:
+          break;
+      }
+    }
+  }
+#endif
   if (params->dictionary.compound.num_chunks != 0) {
     switch (params->hasher.type) {
 #define CASE_(N)                                                    \

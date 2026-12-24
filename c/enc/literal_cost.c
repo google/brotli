@@ -12,6 +12,9 @@
 #include "common/platform.h"
 #include "fast_log.h"
 #include "utf8_util.h"
+#if defined(BROTLI_GOOGLE_HWY)
+#include "hwy_google.h"
+#endif
 
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
@@ -126,10 +129,19 @@ static void EstimateBitCostsForLiteralsUTF8(size_t pos, size_t len, size_t mask,
   }
 }
 
-void BrotliEstimateBitCostsForLiterals(size_t pos, size_t len, size_t mask,
-                                       const uint8_t* data,
-                                       size_t* histogram, float* cost) {
-  if (BrotliIsMostlyUTF8(data, pos, mask, len, kMinUTF8Ratio)) {
+void BrotliEstimateBitCostsForLiteralsWithHwy(size_t pos, size_t len,
+                                              size_t mask, const uint8_t* data,
+                                              size_t* histogram, float* cost,
+                                              BROTLI_BOOL use_hwy) {
+#if defined(BROTLI_GOOGLE_HWY)
+  BROTLI_BOOL is_utf8 = use_hwy
+      ? BrotliIsMostlyUTF8Hwy(data, pos, mask, len, kMinUTF8Ratio)
+      : BrotliIsMostlyUTF8(data, pos, mask, len, kMinUTF8Ratio);
+#else
+  BROTLI_BOOL is_utf8 = BrotliIsMostlyUTF8(data, pos, mask, len, kMinUTF8Ratio);
+  BROTLI_UNUSED(use_hwy);
+#endif
+  if (is_utf8) {
     EstimateBitCostsForLiteralsUTF8(pos, len, mask, data, histogram, cost);
     return;
   } else {
@@ -171,6 +183,13 @@ void BrotliEstimateBitCostsForLiterals(size_t pos, size_t len, size_t mask,
       }
     }
   }
+}
+
+void BrotliEstimateBitCostsForLiterals(size_t pos, size_t len, size_t mask,
+                                       const uint8_t* data,
+                                       size_t* histogram, float* cost) {
+  BrotliEstimateBitCostsForLiteralsWithHwy(
+      pos, len, mask, data, histogram, cost, BROTLI_FALSE);
 }
 
 #if defined(__cplusplus) || defined(c_plusplus)

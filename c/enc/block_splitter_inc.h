@@ -67,10 +67,9 @@ static size_t FN(FindBlocks)(const DataType* data, const size_t length,
                              const double block_switch_bitcost,
                              const size_t num_histograms,
                              const HistogramType* histograms,
-                             double* insert_cost,
-                             double* cost,
-                             uint8_t* switch_signal,
-                             uint8_t* block_id) {
+                             double* insert_cost, double* cost,
+                             uint8_t* switch_signal, uint8_t* block_id,
+                             BROTLI_BOOL use_hwy) {
   const size_t alphabet_size = FN(HistogramDataSize)();
   const size_t bitmap_len = (num_histograms + 7) >> 3;
   size_t num_blocks = 1;
@@ -104,6 +103,15 @@ static size_t FN(FindBlocks)(const DataType* data, const size_t length,
     }
   }
 
+#if defined(BROTLI_GOOGLE_HWY)
+  if (use_hwy) {
+    return FIND_BLOCKS_DP_HWY(data, length, block_switch_bitcost,
+                              num_histograms, insert_cost, cost, switch_signal,
+                              block_id);
+  }
+#else
+  BROTLI_UNUSED(use_hwy);
+#endif
   /* After each iteration of this loop, cost[k] will contain the difference
      between the minimum cost of arriving at the current byte position using
      entropy code k, and the minimum cost of arriving at the current byte
@@ -200,11 +208,10 @@ static void FN(BuildBlockHistograms)(const DataType* data, const size_t length,
 
 /* Given the initial partitioning build partitioning with limited number
  * of histograms (and block types). */
-static void FN(ClusterBlocks)(MemoryManager* m,
-                              const DataType* data, const size_t length,
-                              const size_t num_blocks,
-                              uint8_t* block_ids,
-                              BlockSplit* split) {
+static void FN(ClusterBlocks)(MemoryManager* m, const DataType* data,
+                              const size_t length, const size_t num_blocks,
+                              uint8_t* block_ids, BlockSplit* split,
+                              BROTLI_BOOL use_hwy) {
   uint32_t* histogram_symbols = BROTLI_ALLOC(m, uint32_t, num_blocks);
   uint32_t* u32 =
       BROTLI_ALLOC(m, uint32_t, num_blocks + 4 * HISTOGRAMS_PER_BATCH);
@@ -278,14 +285,22 @@ static void FN(ClusterBlocks)(MemoryManager* m,
       for (k = 0; k < block_length; ++k) {
         FN(HistogramAdd)(&histograms[j], data[pos++]);
       }
+#if defined(BROTLI_GOOGLE_HWY)
+      histograms[j].bit_cost_ =
+          use_hwy ? BrotliPopulationCostHwy(histograms[j].data_,
+                                            FN(HistogramDataSize)(),
+                                            histograms[j].total_count_)
+                  : FN(BrotliPopulationCost)(&histograms[j]);
+#else
       histograms[j].bit_cost_ = FN(BrotliPopulationCost)(&histograms[j]);
+#endif
       new_clusters[j] = (uint32_t)j;
       symbols[j] = (uint32_t)j;
       sizes[j] = 1;
     }
     num_new_clusters = FN(BrotliHistogramCombine)(
         histograms, tmp, sizes, symbols, new_clusters, pairs, num_to_combine,
-        num_to_combine, HISTOGRAMS_PER_BATCH, max_num_pairs);
+        num_to_combine, HISTOGRAMS_PER_BATCH, max_num_pairs, use_hwy);
     BROTLI_ENSURE_CAPACITY(m, HistogramType, all_histograms,
         all_histograms_capacity, all_histograms_size + num_new_clusters);
     BROTLI_ENSURE_CAPACITY(m, uint32_t, cluster_size,
@@ -320,8 +335,8 @@ static void FN(ClusterBlocks)(MemoryManager* m,
   }
   num_final_clusters = FN(BrotliHistogramCombine)(
       all_histograms, tmp, cluster_size, histogram_symbols, clusters, pairs,
-      num_clusters, num_blocks, BROTLI_MAX_NUMBER_OF_BLOCK_TYPES,
-      max_num_pairs);
+      num_clusters, num_blocks, BROTLI_MAX_NUMBER_OF_BLOCK_TYPES, max_num_pairs,
+      use_hwy);
   BROTLI_FREE(m, pairs);
   BROTLI_FREE(m, cluster_size);
 
@@ -344,10 +359,10 @@ static void FN(ClusterBlocks)(MemoryManager* m,
       /* TODO(eustas): should we give a block-switch discount here? */
       best_out = (i == 0) ? histogram_symbols[0] : histogram_symbols[i - 1];
       best_bits = FN(BrotliHistogramBitCostDistance)(
-          tmp, &all_histograms[best_out], tmp + 1);
+          tmp, &all_histograms[best_out], tmp + 1, use_hwy);
       for (j = 0; j < num_final_clusters; ++j) {
         const double cur_bits = FN(BrotliHistogramBitCostDistance)(
-            tmp, &all_histograms[clusters[j]], tmp + 1);
+            tmp, &all_histograms[clusters[j]], tmp + 1, use_hwy);
         if (cur_bits < best_bits) {
           best_bits = cur_bits;
           best_out = clusters[j];
@@ -463,11 +478,9 @@ static void FN(SplitByteVector)(MemoryManager* m,
       return;
     }
     for (i = 0; i < iters; ++i) {
-      num_blocks = FN(FindBlocks)(data, length,
-                                  block_switch_cost,
-                                  num_histograms, histograms,
-                                  insert_cost, cost, switch_signal,
-                                  block_ids);
+      num_blocks = FN(FindBlocks)(data, length, block_switch_cost,
+                                  num_histograms, histograms, insert_cost, cost,
+                                  switch_signal, block_ids, params->use_hwy);
       num_histograms = FN(RemapBlockIds)(block_ids, length,
                                          new_id, num_histograms);
       FN(BuildBlockHistograms)(data, length, block_ids,
@@ -478,7 +491,8 @@ static void FN(SplitByteVector)(MemoryManager* m,
     BROTLI_FREE(m, switch_signal);
     BROTLI_FREE(m, new_id);
     BROTLI_FREE(m, histograms);
-    FN(ClusterBlocks)(m, data, length, num_blocks, block_ids, split);
+    FN(ClusterBlocks)(m, data, length, num_blocks, block_ids, split,
+                      params->use_hwy);
     if (BROTLI_IS_OOM(m)) return;
     BROTLI_FREE(m, block_ids);
   }
