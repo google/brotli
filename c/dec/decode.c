@@ -1248,6 +1248,13 @@ static BROTLI_INLINE void PrepareLiteralDecoding(BrotliDecoderState* s) {
   s->literal_htree = s->literal_hgroup.htrees[s->context_map_slice[0]];
   context_mode = s->context_modes[block_type] & 3;
   s->context_lookup = BROTLI_CONTEXT_LUT(context_mode);
+  if (!s->trivial_literal_context) {
+    size_t j;
+    for (j = 0; j < (1u << BROTLI_LITERAL_CONTEXT_BITS); ++j) {
+      s->literal_ctx_htrees[j] =
+          s->literal_hgroup.htrees[s->context_map_slice[j]];
+    }
+  }
 }
 
 /* Decodes the block type and updates the state for literal context.
@@ -2126,6 +2133,8 @@ CommandInner:
   } else {
     uint8_t p1 = s->ringbuffer[(pos - 1) & s->ringbuffer_mask];
     uint8_t p2 = s->ringbuffer[(pos - 2) & s->ringbuffer_mask];
+    const uint8_t* const context_lookup = s->context_lookup;
+    HuffmanCode* const* const ctx_htrees = s->literal_ctx_htrees;
     do {
       const HuffmanCode* hc;
       uint8_t context;
@@ -2137,9 +2146,9 @@ CommandInner:
       if (BROTLI_PREDICT_FALSE(s->block_length[0] == 0)) {
         goto NextLiteralBlock;
       }
-      context = BROTLI_CONTEXT(p1, p2, s->context_lookup);
+      context = BROTLI_CONTEXT(p1, p2, context_lookup);
       BROTLI_LOG_UINT(context);
-      hc = s->literal_hgroup.htrees[s->context_map_slice[context]];
+      hc = ctx_htrees[context];
       p2 = p1;
       if (!safe) {
         p1 = (uint8_t)ReadSymbol(hc, br);
@@ -2335,22 +2344,40 @@ CommandPostDecodeLiterals:
     memmove16(copy_dst, copy_src);
     if (src_end > pos && dst_end > src_start) {
       /* Regions intersect. */
-      goto CommandPostWrapCopy;
-    }
-    if (dst_end >= s->ringbuffer_size || src_end >= s->ringbuffer_size) {
-      /* At least one region wraps. */
-      goto CommandPostWrapCopy;
-    }
-    pos += i;
-    if (i > 16) {
-      if (i > 32) {
-        memcpy(copy_dst + 16, copy_src + 16, (size_t)(i - 16));
+      int k;
+      if (s->distance_code < 8 || pos < s->distance_code ||
+          dst_end >= s->ringbuffer_size) {
+        goto CommandPostWrapCopy;
+      }
+      /* Forward overlap without wrap: copy in chunks no longer than the
+         distance, so each chunk reads only already-final bytes. Overshoot
+         past |dst_end| is less than 16 bytes, which the window gap and
+         ring-buffer slack cover. */
+      if (s->distance_code >= 16) {
+        for (k = 16; k < i; k += 16) {
+          memmove16(copy_dst + k, copy_src + k);
+        }
       } else {
-        /* This branch covers about 45% cases.
-           Fixed size short copy allows more compiler optimizations. */
-        memmove16(copy_dst + 16, copy_src + 16);
+        for (k = 8; k < i; k += 8) {
+          memcpy(copy_dst + k, copy_src + k, 8);
+        }
+      }
+    } else {
+      if (dst_end >= s->ringbuffer_size || src_end >= s->ringbuffer_size) {
+        /* At least one region wraps. */
+        goto CommandPostWrapCopy;
+      }
+      if (i > 16) {
+        if (i > 32) {
+          memcpy(copy_dst + 16, copy_src + 16, (size_t)(i - 16));
+        } else {
+          /* This branch covers about 45% cases.
+             Fixed size short copy allows more compiler optimizations. */
+          memmove16(copy_dst + 16, copy_src + 16);
+        }
       }
     }
+    pos += i;
   }
   BROTLI_LOG_UINT(s->meta_block_remaining_len);
   if (s->meta_block_remaining_len <= 0) {
