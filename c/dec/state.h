@@ -306,6 +306,9 @@ struct BrotliDecoderStateStruct {
   brotli_reg_t num_dist_htrees;
   uint8_t* dist_context_map;
   HuffmanCode* literal_htree;
+  /* Per-context literal Huffman tables for the current block type; filled
+     only when the block type has a non-trivial literal context. */
+  HuffmanCode* literal_ctx_htrees[1 << BROTLI_LITERAL_CONTEXT_BITS];
 
   /* For partial write operations. */
   size_t rb_roundtrips;  /* how many times we went around the ring-buffer */
