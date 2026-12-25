@@ -723,8 +723,11 @@ static BROTLI_INLINE void BrotliBuildMetaBlockGreedyInternal(
         num_literals, &mb->literal_split, &mb->literal_histograms,
         &mb->literal_histograms_size);
   } else {
+    /* Each new literal block type in the greedy unclustered splitter emits
+       |num_contexts| Huffman trees; scale the split threshold accordingly. */
     InitContextBlockSplitter(m, &arena->lit_blocks.ctx, 256, num_contexts, 512,
-        400.0, num_literals, &mb->literal_split, &mb->literal_histograms,
+        400.0 + 100.0 * (double)(num_contexts - 1), num_literals,
+        &mb->literal_split, &mb->literal_histograms,
         &mb->literal_histograms_size);
   }
   if (BROTLI_IS_OOM(m)) return;
