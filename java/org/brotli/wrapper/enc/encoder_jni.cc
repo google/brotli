@@ -47,7 +47,7 @@ extern "C" {
  * @returns direct ByteBuffer if directBufferSize is not 0; otherwise null
  */
 JNIEXPORT jobject JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativeCreate(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx) {
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx) {
   bool ok = true;
   EncoderHandle* handle = nullptr;
   jlong context[5];
@@ -121,7 +121,7 @@ JNIEXPORT jobject JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativeCreate(
  *                     0 to process further previous input
  */
 JNIEXPORT void JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativePush(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx, jint input_length) {
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx, jint input_length) {
   jlong context[5];
   env->GetLongArrayRegion(ctx, 0, 5, context);
   EncoderHandle* handle = getHandle(reinterpret_cast<void*>(context[0]));
@@ -171,7 +171,7 @@ JNIEXPORT void JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativePush(
  *          any further invocation; null in case of error
  */
 JNIEXPORT jobject JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativePull(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx) {
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx) {
   jlong context[5];
   env->GetLongArrayRegion(ctx, 0, 5, context);
   EncoderHandle* handle = getHandle(reinterpret_cast<void*>(context[0]));
@@ -191,7 +191,7 @@ JNIEXPORT jobject JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativePull(
  * @param ctx {in_cookie} tuple
  */
 JNIEXPORT void JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativeDestroy(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx) {
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx) {
   jlong context[2];
   env->GetLongArrayRegion(ctx, 0, 2, context);
   EncoderHandle* handle = getHandle(reinterpret_cast<void*>(context[0]));
@@ -205,7 +205,7 @@ JNIEXPORT void JNICALL Java_org_brotli_wrapper_enc_EncoderJNI_nativeDestroy(
 
 JNIEXPORT jboolean JNICALL
 Java_org_brotli_wrapper_enc_EncoderJNI_nativeAttachDictionary(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx, jobject dictionary) {
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx, jobject dictionary) {
   jlong context[2];
   env->GetLongArrayRegion(ctx, 0, 2, context);
   EncoderHandle* handle = getHandle(reinterpret_cast<void*>(context[0]));
@@ -240,7 +240,7 @@ Java_org_brotli_wrapper_enc_EncoderJNI_nativeAttachDictionary(
 
 JNIEXPORT void JNICALL
 Java_org_brotli_wrapper_enc_EncoderJNI_nativeDestroyDictionary(
-    JNIEnv* env, jobject /*jobj*/, jobject dictionary) {
+    JNIEnv* env, jclass /*jcls*/, jobject dictionary) {
   if (!dictionary) {
     return;
   }
@@ -255,7 +255,7 @@ Java_org_brotli_wrapper_enc_EncoderJNI_nativeDestroyDictionary(
 
 JNIEXPORT jobject JNICALL
 Java_org_brotli_wrapper_enc_EncoderJNI_nativePrepareDictionary(
-    JNIEnv* env, jobject /*jobj*/, jobject dictionary, jlong type) {
+    JNIEnv* env, jclass /*jcls*/, jobject dictionary, jlong type) {
   if (!dictionary) {
     return nullptr;
   }
