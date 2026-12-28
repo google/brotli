@@ -372,6 +372,8 @@ BROTLI_ENC_API void BrotliEncoderDestroyPreparedDictionary(
  *
  * @returns ::BROTLI_FALSE in case of error
  * @returns ::BROTLI_TRUE otherwise
+ *
+ * @note If the dictionary is rejected, encoder state is left unchanged.
  */
 BROTLI_ENC_API BROTLI_BOOL BrotliEncoderAttachPreparedDictionary(
     BrotliEncoderState* state,
@@ -415,13 +417,15 @@ BROTLI_ENC_API size_t BrotliEncoderMaxCompressedSize(size_t input_size);
  * @param encoded_buffer compressed data destination buffer
  * @returns ::BROTLI_FALSE in case of compression error
  * @returns ::BROTLI_FALSE if output buffer is too small
+ * @returns ::BROTLI_FALSE if arguments are invalid (e.g. a null buffer
+ *          with a non-zero size, or a null @p encoded_size)
  * @returns ::BROTLI_TRUE otherwise
  */
 BROTLI_ENC_API BROTLI_BOOL BrotliEncoderCompress(
     int quality, int lgwin, BrotliEncoderMode mode, size_t input_size,
     const uint8_t input_buffer[BROTLI_ARRAY_PARAM(input_size)],
     size_t* encoded_size,
-    uint8_t encoded_buffer[BROTLI_ARRAY_PARAM(*encoded_size)]);
+    uint8_t* encoded_buffer);
 
 /**
  * Compresses input stream to output stream.
@@ -484,6 +488,12 @@ BROTLI_ENC_API BROTLI_BOOL BrotliEncoderCompress(
  * @param[out] total_out number of bytes produced so far; can be @c NULL
  * @returns ::BROTLI_FALSE if there was an error
  * @returns ::BROTLI_TRUE otherwise
+ *
+ * @note Invalid arguments (null @p state, @p available_in or
+ *       @p available_out, a null buffer with a non-zero size, or an
+ *       unrecognized @p op) are rejected before any input is consumed
+ *       or encoder state is mutated, so the call may be retried with
+ *       corrected arguments.
  */
 BROTLI_ENC_API BROTLI_BOOL BrotliEncoderCompressStream(
     BrotliEncoderState* state, BrotliEncoderOperation op, size_t* available_in,
@@ -536,7 +546,8 @@ BROTLI_ENC_API BROTLI_BOOL BrotliEncoderHasMoreOutput(
  *                 @b out: amount of data pointed by returned pointer and
  *                 considered consumed; \n
  *                 out value is never greater than in value, unless it is @c 0
- * @returns pointer to output data
+ * @returns pointer to output data, or @c NULL if there is no output or
+ *          arguments are invalid
  */
 BROTLI_ENC_API const uint8_t* BrotliEncoderTakeOutput(
     BrotliEncoderState* state, size_t* size);

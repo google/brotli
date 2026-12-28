@@ -260,6 +260,11 @@ if (NOT BROTLI_DISABLE_TESTS AND BROTLI_BUILD_TOOLS)
   include(CTest)
   enable_testing()
 
+  add_executable(brotli_api_test tests/api_test.c)
+  target_link_libraries(brotli_api_test ${BROTLI_LIBRARIES})
+  add_test(NAME "${BROTLI_TEST_PREFIX}api_test"
+    COMMAND ${BROTLI_WRAPPER} $<TARGET_FILE:brotli_api_test>)
+
   set(ROUNDTRIP_INPUTS
     tests/testdata/alice29.txt
     tests/testdata/asyoulik.txt
