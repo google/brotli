@@ -876,8 +876,8 @@ static void BuildAndStoreBlockSwitchEntropyCodes(BlockEncoder* self,
 
 /* Stores the next symbol with the entropy code of the current block type.
    Updates the block type and block length at block boundaries. */
-static void StoreSymbol(BlockEncoder* self, size_t symbol, size_t* storage_ix,
-    uint8_t* storage) {
+static BROTLI_NOINLINE void StoreSymbol(BlockEncoder* self, size_t symbol,
+    size_t* storage_ix, uint8_t* storage) {
   if (self->block_len_ == 0) {
     size_t block_ix = ++self->block_ix_;
     uint32_t block_len = self->block_lengths_[block_ix];
@@ -897,9 +897,9 @@ static void StoreSymbol(BlockEncoder* self, size_t symbol, size_t* storage_ix,
 /* Stores the next symbol with the entropy code of the current block type and
    context value.
    Updates the block type and block length at block boundaries. */
-static void StoreSymbolWithContext(BlockEncoder* self, size_t symbol,
-    size_t context, const uint32_t* context_map, size_t* storage_ix,
-    uint8_t* storage, const size_t context_bits) {
+static BROTLI_INLINE void StoreSymbolWithContext(BlockEncoder* self,
+    size_t symbol, size_t context, const uint32_t* context_map,
+    size_t* storage_ix, uint8_t* storage, const size_t context_bits) {
   if (self->block_len_ == 0) {
     size_t block_ix = ++self->block_ix_;
     uint32_t block_len = self->block_lengths_[block_ix];
@@ -943,6 +943,582 @@ typedef struct StoreMetablockArena {
   BlockEncoder distance_enc;
   EncodeContextMapArena context_map_arena;
 } StoreMetablockArena;
+
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+
+typedef struct BitStreamState64 {
+  uint64_t bit_buf;
+  uint32_t nbits;
+  uint8_t* out_p;
+} BitStreamState64;
+
+/* Postcondition: bs->nbits in [0..7], (bs->bit_buf >> bs->nbits) == 0. */
+static BROTLI_INLINE void BitBufInit64(
+    BitStreamState64* BROTLI_RESTRICT bs, size_t storage_ix, uint8_t* storage) {
+  uint8_t* p = &storage[storage_ix >> 3];
+  uint32_t nb = (uint32_t)(storage_ix & 7u);
+  bs->out_p = p;
+  bs->nbits = nb;
+  bs->bit_buf = (nb != 0u) ? ((uint64_t)(*p) & ((1u << nb) - 1u)) : (uint64_t)0u;
+}
+
+/* Branchless append + normalize: REQUIRES bs->nbits <= 7u AND n <= 56u. */
+static BROTLI_INLINE void BitBufPutNorm64(
+    BitStreamState64* BROTLI_RESTRICT bs, uint32_t n, uint64_t val) {
+  const uint32_t nb = bs->nbits + n;
+  const uint64_t buf = bs->bit_buf | (val << bs->nbits);
+  BROTLI_UNALIGNED_STORE64LE(bs->out_p, buf);
+  bs->out_p += (nb >> 3);
+  bs->bit_buf = buf >> (nb & 56u);
+  bs->nbits = nb & 7u;
+}
+
+/* Epilogue: bs->nbits is in [0..7]; stores final partial/zero byte cleanly. */
+static BROTLI_INLINE void BitBufFinish64(
+    const BitStreamState64* BROTLI_RESTRICT bs,
+    size_t* BROTLI_RESTRICT storage_ix, const uint8_t* storage) {
+  *bs->out_p = (uint8_t)bs->bit_buf;
+  *storage_ix = ((size_t)(bs->out_p - storage) << 3) + (size_t)bs->nbits;
+}
+
+/* Emits command symbol + extra bits, leaving bs->nbits in [0..7]. */
+static BROTLI_INLINE void EmitCommandAndExtra64(
+    BitStreamState64* BROTLI_RESTRICT bs,
+    const Command* BROTLI_RESTRICT cmd, uint32_t cmd_code,
+    uint32_t c_depth, uint64_t c_bits) {
+  if (BROTLI_PREDICT_TRUE((cmd_code & ~128u) < 48u)) {
+    BitBufPutNorm64(bs, c_depth, c_bits);
+  } else {
+    const uint32_t r2 = (cmd_code >> 6) << 1;
+    const uint16_t inscode = (uint16_t)(
+        ((cmd_code >> 3) & 7u) | (((0x00298500u >> r2) & 3u) << 3));
+    const uint16_t copycode = (uint16_t)(
+        (cmd_code & 7u) | (((0x00262444u >> r2) & 3u) << 3));
+    const uint32_t insnumextra = GetInsertExtra(inscode);
+    const uint32_t copynumextra = GetCopyExtra(copycode);
+    const uint32_t tot_extra = insnumextra + copynumextra;
+    const uint64_t insextraval =
+        (uint64_t)(cmd->insert_len_ - GetInsertBase(inscode));
+    const uint64_t copyextraval =
+        (uint64_t)(CommandCopyLenCode(cmd) - GetCopyBase(copycode));
+    const uint64_t extra_bits = (copyextraval << insnumextra) | insextraval;
+    if (BROTLI_PREDICT_TRUE(c_depth + tot_extra <= 56u)) {
+      BitBufPutNorm64(bs, c_depth + tot_extra, c_bits | (extra_bits << c_depth));
+    } else {
+      BitBufPutNorm64(bs, c_depth, c_bits);
+      BitBufPutNorm64(bs, tot_extra, extra_bits);
+    }
+  }
+}
+
+/* t_depth + l_depth + len_nextra <= 15 + 15 + 24 = 54 <= 56. */
+static BROTLI_INLINE void EmitBlockSwitch64(
+    BitStreamState64* BROTLI_RESTRICT bs,
+    BlockSplitCode* BROTLI_RESTRICT code,
+    uint32_t block_len, uint8_t block_type) {
+  const size_t typecode =
+      NextBlockTypeCode(&code->type_code_calculator, block_type);
+  size_t lencode;
+  uint32_t len_nextra;
+  uint32_t len_extra;
+  const uint32_t t_depth = code->type_depths[typecode];
+  const uint64_t t_bits = code->type_bits[typecode];
+  uint32_t l_depth;
+  uint64_t sw_val;
+  GetBlockLengthPrefixCode(block_len, &lencode, &len_nextra, &len_extra);
+  l_depth = code->length_depths[lencode];
+  sw_val = t_bits | ((uint64_t)code->length_bits[lencode] << t_depth) |
+           ((uint64_t)len_extra << (t_depth + l_depth));
+  BitBufPutNorm64(bs, t_depth + l_depth + len_nextra, sw_val);
+}
+
+/* Branchless 4x + straight-line 1..3 tail (REQUIRES max_lit_depth <= 14). */
+static BROTLI_INLINE void EmitLiteralsPacked4xSlice64(
+    BitStreamState64* BROTLI_RESTRICT bs,
+    const uint8_t* BROTLI_RESTRICT lit_p, size_t len,
+    const uint32_t* BROTLI_RESTRICT lit_pack) {
+  uint64_t buf = bs->bit_buf;
+  uint32_t nb = bs->nbits;
+  uint8_t* dst = bs->out_p;
+  while (len >= 4u) {
+    const uint32_t lc0 = lit_pack[lit_p[0]];
+    const uint32_t lc1 = lit_pack[lit_p[1]];
+    const uint32_t lc2 = lit_pack[lit_p[2]];
+    const uint32_t lc3 = lit_pack[lit_p[3]];
+    const uint32_t d0 = lc0 >> 16;
+    const uint32_t d1 = lc1 >> 16;
+    const uint32_t d2 = lc2 >> 16;
+    const uint32_t d01 = d0 + d1;
+    const uint64_t p01 =
+        (uint64_t)(uint16_t)lc0 | ((uint64_t)(uint16_t)lc1 << d0);
+    const uint64_t p23 =
+        (uint64_t)(uint16_t)lc2 | ((uint64_t)(uint16_t)lc3 << d2);
+    buf |= (p01 | (p23 << d01)) << nb;
+    nb += d01 + d2 + (lc3 >> 16);
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+    lit_p += 4;
+    len -= 4u;
+  }
+  if (len != 0u) {
+    uint32_t lc = lit_pack[lit_p[0]];
+    buf |= (uint64_t)(uint16_t)lc << nb;
+    nb += lc >> 16;
+    if (len >= 2u) {
+      lc = lit_pack[lit_p[1]];
+      buf |= (uint64_t)(uint16_t)lc << nb;
+      nb += lc >> 16;
+      if (len >= 3u) {
+        lc = lit_pack[lit_p[2]];
+        buf |= (uint64_t)(uint16_t)lc << nb;
+        nb += lc >> 16;
+      }
+    }
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+  }
+  bs->bit_buf = buf;
+  bs->nbits = nb;
+  bs->out_p = dst;
+}
+
+/* Branchless 3x + straight-line 1..2 tail (safe for ALL depths <= 15). */
+static BROTLI_INLINE void EmitLiteralsPacked3xSlice64(
+    BitStreamState64* BROTLI_RESTRICT bs,
+    const uint8_t* BROTLI_RESTRICT lit_p, size_t len,
+    const uint32_t* BROTLI_RESTRICT lit_pack) {
+  uint64_t buf = bs->bit_buf;
+  uint32_t nb = bs->nbits;
+  uint8_t* dst = bs->out_p;
+  while (len >= 3u) {
+    const uint32_t lc0 = lit_pack[lit_p[0]];
+    const uint32_t lc1 = lit_pack[lit_p[1]];
+    const uint32_t lc2 = lit_pack[lit_p[2]];
+    const uint32_t d0 = lc0 >> 16;
+    const uint32_t d1 = lc1 >> 16;
+    const uint32_t d01 = d0 + d1;
+    const uint64_t p012 = (uint64_t)(uint16_t)lc0 |
+        ((uint64_t)(uint16_t)lc1 << d0) |
+        ((uint64_t)(uint16_t)lc2 << d01);
+    buf |= p012 << nb;
+    nb += d01 + (lc2 >> 16);
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+    lit_p += 3;
+    len -= 3u;
+  }
+  if (len != 0u) {
+    uint32_t lc = lit_pack[lit_p[0]];
+    buf |= (uint64_t)(uint16_t)lc << nb;
+    nb += lc >> 16;
+    if (len >= 2u) {
+      lc = lit_pack[lit_p[1]];
+      buf |= (uint64_t)(uint16_t)lc << nb;
+      nb += lc >> 16;
+    }
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+  }
+  bs->bit_buf = buf;
+  bs->nbits = nb;
+  bs->out_p = dst;
+}
+
+static BROTLI_INLINE void EmitLiteralsUnpackedSlice64(
+    BitStreamState64* BROTLI_RESTRICT bs,
+    const uint8_t* BROTLI_RESTRICT lit_p, size_t len,
+    const uint8_t* BROTLI_RESTRICT depths,
+    const uint16_t* BROTLI_RESTRICT bits) {
+  uint64_t buf = bs->bit_buf;
+  uint32_t nb = bs->nbits;
+  uint8_t* dst = bs->out_p;
+  while (len >= 3u) {
+    const uint8_t s0 = lit_p[0];
+    const uint8_t s1 = lit_p[1];
+    const uint8_t s2 = lit_p[2];
+    const uint32_t d0 = depths[s0];
+    const uint32_t d1 = depths[s1];
+    const uint32_t d01 = d0 + d1;
+    const uint64_t p012 = (uint64_t)bits[s0] |
+        ((uint64_t)bits[s1] << d0) |
+        ((uint64_t)bits[s2] << d01);
+    buf |= p012 << nb;
+    nb += d01 + depths[s2];
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+    lit_p += 3;
+    len -= 3u;
+  }
+  if (len != 0u) {
+    uint8_t s = lit_p[0];
+    buf |= (uint64_t)bits[s] << nb;
+    nb += depths[s];
+    if (len >= 2u) {
+      s = lit_p[1];
+      buf |= (uint64_t)bits[s] << nb;
+      nb += depths[s];
+    }
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+  }
+  bs->bit_buf = buf;
+  bs->nbits = nb;
+  bs->out_p = dst;
+}
+
+static BROTLI_INLINE void EmitLiteralsCtxSlice64(
+    BitStreamState64* BROTLI_RESTRICT bs,
+    const uint8_t* BROTLI_RESTRICT lit_p, size_t len,
+    uint8_t* BROTLI_RESTRICT p_prev1, uint8_t* BROTLI_RESTRICT p_prev2,
+    ContextLut lut, const uint32_t* BROTLI_RESTRICT ctx_map,
+    const uint8_t* BROTLI_RESTRICT lit_depths,
+    const uint16_t* BROTLI_RESTRICT lit_bits) {
+  uint8_t prev1 = *p_prev1;
+  uint8_t prev2 = *p_prev2;
+  uint64_t buf = bs->bit_buf;
+  uint32_t nb = bs->nbits;
+  uint8_t* dst = bs->out_p;
+  while (len >= 3u) {
+    const uint8_t b0 = lit_p[0];
+    const uint8_t b1 = lit_p[1];
+    const uint8_t b2 = lit_p[2];
+    const size_t c0 = BROTLI_CONTEXT(prev1, prev2, lut);
+    const size_t c1 = BROTLI_CONTEXT(b0, prev1, lut);
+    const size_t c2 = BROTLI_CONTEXT(b1, b0, lut);
+    const size_t ix0 = ((size_t)ctx_map[c0] << 8) + b0;
+    const size_t ix1 = ((size_t)ctx_map[c1] << 8) + b1;
+    const size_t ix2 = ((size_t)ctx_map[c2] << 8) + b2;
+    const uint32_t d0 = lit_depths[ix0];
+    const uint32_t d1 = lit_depths[ix1];
+    const uint32_t d01 = d0 + d1;
+    const uint64_t p012 = (uint64_t)lit_bits[ix0] |
+        ((uint64_t)lit_bits[ix1] << d0) |
+        ((uint64_t)lit_bits[ix2] << d01);
+    buf |= p012 << nb;
+    nb += d01 + lit_depths[ix2];
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+    prev2 = b1;
+    prev1 = b2;
+    lit_p += 3;
+    len -= 3u;
+  }
+  if (len != 0u) {
+    uint8_t b = lit_p[0];
+    size_t ix = ((size_t)ctx_map[BROTLI_CONTEXT(prev1, prev2, lut)] << 8) + b;
+    buf |= (uint64_t)lit_bits[ix] << nb;
+    nb += lit_depths[ix];
+    prev2 = prev1;
+    prev1 = b;
+    if (len >= 2u) {
+      b = lit_p[1];
+      ix = ((size_t)ctx_map[BROTLI_CONTEXT(prev1, prev2, lut)] << 8) + b;
+      buf |= (uint64_t)lit_bits[ix] << nb;
+      nb += lit_depths[ix];
+      prev2 = prev1;
+      prev1 = b;
+    }
+    BROTLI_UNALIGNED_STORE64LE(dst, buf);
+    dst += (nb >> 3);
+    buf >>= (nb & 56u);
+    nb &= 7u;
+  }
+  *p_prev1 = prev1;
+  *p_prev2 = prev2;
+  bs->bit_buf = buf;
+  bs->nbits = nb;
+  bs->out_p = dst;
+}
+
+static BROTLI_INLINE void StoreMetaBlockCommands64(
+    const uint8_t* BROTLI_RESTRICT input, size_t pos, size_t mask,
+    uint8_t prev_byte, uint8_t prev_byte2, ContextLut literal_context_lut,
+    const Command* BROTLI_RESTRICT commands, size_t n_commands,
+    const MetaBlockSplit* BROTLI_RESTRICT mb,
+    StoreMetablockArena* BROTLI_RESTRICT arena,
+    size_t* BROTLI_RESTRICT storage_ix, uint8_t* BROTLI_RESTRICT storage) {
+  BitStreamState64 bs;
+  const Command* cmd_p = commands;
+  const Command* const cmd_end = commands + n_commands;
+  BitBufInit64(&bs, *storage_ix, storage);
+
+  if (mb->literal_context_map_size == 0u) {
+    if (mb->literal_histograms_size == 1u &&
+        arena->literal_enc.num_blocks_ <= 1u &&
+        arena->command_enc.num_blocks_ <= 1u &&
+        arena->distance_enc.num_blocks_ <= 1u &&
+        mb->distance_context_map_size == 0u) {
+      uint32_t* BROTLI_RESTRICT const lit_pack =
+          arena->context_map_arena.histogram;
+      const uint8_t* BROTLI_RESTRICT const l_depths = arena->literal_enc.depths_;
+      const uint16_t* BROTLI_RESTRICT const l_bits = arena->literal_enc.bits_;
+      const uint8_t* BROTLI_RESTRICT const c_depths = arena->command_enc.depths_;
+      const uint16_t* BROTLI_RESTRICT const c_bits = arena->command_enc.bits_;
+      const uint8_t* BROTLI_RESTRICT const d_depths =
+          arena->distance_enc.depths_;
+      const uint16_t* BROTLI_RESTRICT const d_bits = arena->distance_enc.bits_;
+      const uint32_t* BROTLI_RESTRICT const lh =
+          &mb->literal_histograms[0].data_[0];
+      uint32_t max_d = 0u;
+      size_t k;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+      for (k = 0; k < BROTLI_NUM_LITERAL_SYMBOLS; ++k) {
+        if (lh[k] != 0u) {
+          const uint32_t d = l_depths[k];
+          lit_pack[k] = (uint32_t)l_bits[k] | (d << 16);
+          if (d > max_d) max_d = d;
+        }
+      }
+      for (; cmd_p != cmd_end; ++cmd_p) {
+        const Command cmd = *cmd_p;
+        const uint32_t cmd_code = cmd.cmd_prefix_;
+        const uint32_t copy_len = CommandCopyLen(&cmd);
+        EmitCommandAndExtra64(
+            &bs, &cmd, cmd_code, c_depths[cmd_code], c_bits[cmd_code]);
+        if (cmd.insert_len_ != 0u) {
+          const size_t ins_len = cmd.insert_len_;
+          const size_t masked = pos & mask;
+          pos += ins_len;
+          if (max_d <= 14u) {
+            if (BROTLI_PREDICT_TRUE(masked + ins_len <= mask + 1u)) {
+              EmitLiteralsPacked4xSlice64(&bs, &input[masked], ins_len, lit_pack);
+            } else {
+              const size_t len1 = mask + 1u - masked;
+              EmitLiteralsPacked4xSlice64(&bs, &input[masked], len1, lit_pack);
+              EmitLiteralsPacked4xSlice64(
+                  &bs, &input[0], ins_len - len1, lit_pack);
+            }
+          } else {
+            if (BROTLI_PREDICT_TRUE(masked + ins_len <= mask + 1u)) {
+              EmitLiteralsPacked3xSlice64(&bs, &input[masked], ins_len, lit_pack);
+            } else {
+              const size_t len1 = mask + 1u - masked;
+              EmitLiteralsPacked3xSlice64(&bs, &input[masked], len1, lit_pack);
+              EmitLiteralsPacked3xSlice64(
+                  &bs, &input[0], ins_len - len1, lit_pack);
+            }
+          }
+        }
+        pos += copy_len;
+        if (copy_len != 0u && cmd_code >= 128u) {
+          const size_t dist_code = cmd.dist_prefix_ & 0x3FFu;
+          const uint32_t d_depth = d_depths[dist_code];
+          const uint64_t d_val = (uint64_t)d_bits[dist_code] |
+              ((uint64_t)cmd.dist_extra_ << d_depth);
+          BitBufPutNorm64(
+              &bs, d_depth + (uint32_t)(cmd.dist_prefix_ >> 10), d_val);
+        }
+      }
+      BitBufFinish64(&bs, storage_ix, storage);
+      return;
+    }
+
+    for (; cmd_p != cmd_end; ++cmd_p) {
+      const Command cmd = *cmd_p;
+      const uint32_t cmd_code = cmd.cmd_prefix_;
+      const uint32_t copy_len = CommandCopyLen(&cmd);
+      if (BROTLI_PREDICT_FALSE(arena->command_enc.block_len_ == 0u)) {
+        const size_t b_ix = ++arena->command_enc.block_ix_;
+        const uint32_t blen = arena->command_enc.block_lengths_[b_ix];
+        const uint8_t btype = arena->command_enc.block_types_[b_ix];
+        arena->command_enc.block_len_ = blen;
+        arena->command_enc.entropy_ix_ =
+            (size_t)btype * BROTLI_NUM_COMMAND_SYMBOLS;
+        EmitBlockSwitch64(
+            &bs, &arena->command_enc.block_split_code_, blen, btype);
+      }
+      --arena->command_enc.block_len_;
+      {
+        const size_t c_ix = arena->command_enc.entropy_ix_ + cmd_code;
+        EmitCommandAndExtra64(&bs, &cmd, cmd_code,
+            arena->command_enc.depths_[c_ix], arena->command_enc.bits_[c_ix]);
+      }
+      if (cmd.insert_len_ != 0u) {
+        size_t rem = cmd.insert_len_;
+        while (rem != 0u) {
+          size_t chunk;
+          size_t masked;
+          size_t l_eix;
+          if (BROTLI_PREDICT_FALSE(arena->literal_enc.block_len_ == 0u)) {
+            const size_t b_ix = ++arena->literal_enc.block_ix_;
+            const uint32_t blen = arena->literal_enc.block_lengths_[b_ix];
+            const uint8_t btype = arena->literal_enc.block_types_[b_ix];
+            arena->literal_enc.block_len_ = blen;
+            arena->literal_enc.entropy_ix_ = (size_t)btype << 8;
+            EmitBlockSwitch64(
+                &bs, &arena->literal_enc.block_split_code_, blen, btype);
+          }
+          chunk = BROTLI_MIN(size_t, rem, arena->literal_enc.block_len_);
+          arena->literal_enc.block_len_ -= chunk;
+          rem -= chunk;
+          l_eix = arena->literal_enc.entropy_ix_;
+          masked = pos & mask;
+          pos += chunk;
+          if (BROTLI_PREDICT_TRUE(masked + chunk <= mask + 1u)) {
+            EmitLiteralsUnpackedSlice64(&bs, &input[masked], chunk,
+                &arena->literal_enc.depths_[l_eix],
+                &arena->literal_enc.bits_[l_eix]);
+          } else {
+            const size_t len1 = mask + 1u - masked;
+            EmitLiteralsUnpackedSlice64(&bs, &input[masked], len1,
+                &arena->literal_enc.depths_[l_eix],
+                &arena->literal_enc.bits_[l_eix]);
+            EmitLiteralsUnpackedSlice64(&bs, &input[0], chunk - len1,
+                &arena->literal_enc.depths_[l_eix],
+                &arena->literal_enc.bits_[l_eix]);
+          }
+        }
+      }
+      pos += copy_len;
+      if (copy_len != 0u && cmd_code >= 128u) {
+        const size_t dist_code = cmd.dist_prefix_ & 0x3FFu;
+        size_t d_ix;
+        if (BROTLI_PREDICT_FALSE(arena->distance_enc.block_len_ == 0u)) {
+          const size_t b_ix = ++arena->distance_enc.block_ix_;
+          const uint32_t blen = arena->distance_enc.block_lengths_[b_ix];
+          const uint8_t btype = arena->distance_enc.block_types_[b_ix];
+          arena->distance_enc.block_len_ = blen;
+          arena->distance_enc.entropy_ix_ =
+              (mb->distance_context_map_size == 0u) ?
+              ((size_t)btype * arena->distance_enc.histogram_length_) :
+              ((size_t)btype << BROTLI_DISTANCE_CONTEXT_BITS);
+          EmitBlockSwitch64(
+              &bs, &arena->distance_enc.block_split_code_, blen, btype);
+        }
+        --arena->distance_enc.block_len_;
+        if (mb->distance_context_map_size == 0u) {
+          d_ix = arena->distance_enc.entropy_ix_ + dist_code;
+        } else {
+          const size_t histo_ix = mb->distance_context_map[
+              arena->distance_enc.entropy_ix_ + CommandDistanceContext(&cmd)];
+          d_ix = histo_ix * arena->distance_enc.histogram_length_ + dist_code;
+        }
+        {
+          const uint32_t d_depth = arena->distance_enc.depths_[d_ix];
+          const uint64_t d_val = (uint64_t)arena->distance_enc.bits_[d_ix] |
+              ((uint64_t)cmd.dist_extra_ << d_depth);
+          BitBufPutNorm64(
+              &bs, d_depth + (uint32_t)(cmd.dist_prefix_ >> 10), d_val);
+        }
+      }
+    }
+  } else {
+    for (; cmd_p != cmd_end; ++cmd_p) {
+      const Command cmd = *cmd_p;
+      const uint32_t cmd_code = cmd.cmd_prefix_;
+      const uint32_t copy_len = CommandCopyLen(&cmd);
+      if (BROTLI_PREDICT_FALSE(arena->command_enc.block_len_ == 0u)) {
+        const size_t b_ix = ++arena->command_enc.block_ix_;
+        const uint32_t blen = arena->command_enc.block_lengths_[b_ix];
+        const uint8_t btype = arena->command_enc.block_types_[b_ix];
+        arena->command_enc.block_len_ = blen;
+        arena->command_enc.entropy_ix_ =
+            (size_t)btype * BROTLI_NUM_COMMAND_SYMBOLS;
+        EmitBlockSwitch64(
+            &bs, &arena->command_enc.block_split_code_, blen, btype);
+      }
+      --arena->command_enc.block_len_;
+      {
+        const size_t c_ix = arena->command_enc.entropy_ix_ + cmd_code;
+        EmitCommandAndExtra64(&bs, &cmd, cmd_code,
+            arena->command_enc.depths_[c_ix], arena->command_enc.bits_[c_ix]);
+      }
+      if (cmd.insert_len_ != 0u) {
+        size_t rem = cmd.insert_len_;
+        while (rem != 0u) {
+          size_t chunk;
+          size_t masked;
+          const uint32_t* ctx_map;
+          if (BROTLI_PREDICT_FALSE(arena->literal_enc.block_len_ == 0u)) {
+            const size_t b_ix = ++arena->literal_enc.block_ix_;
+            const uint32_t blen = arena->literal_enc.block_lengths_[b_ix];
+            const uint8_t btype = arena->literal_enc.block_types_[b_ix];
+            arena->literal_enc.block_len_ = blen;
+            arena->literal_enc.entropy_ix_ =
+                (size_t)btype << BROTLI_LITERAL_CONTEXT_BITS;
+            EmitBlockSwitch64(
+                &bs, &arena->literal_enc.block_split_code_, blen, btype);
+          }
+          chunk = BROTLI_MIN(size_t, rem, arena->literal_enc.block_len_);
+          arena->literal_enc.block_len_ -= chunk;
+          rem -= chunk;
+          ctx_map = &mb->literal_context_map[arena->literal_enc.entropy_ix_];
+          masked = pos & mask;
+          pos += chunk;
+          if (BROTLI_PREDICT_TRUE(masked + chunk <= mask + 1u)) {
+            EmitLiteralsCtxSlice64(&bs, &input[masked], chunk,
+                &prev_byte, &prev_byte2, literal_context_lut, ctx_map,
+                arena->literal_enc.depths_, arena->literal_enc.bits_);
+          } else {
+            const size_t len1 = mask + 1u - masked;
+            EmitLiteralsCtxSlice64(&bs, &input[masked], len1,
+                &prev_byte, &prev_byte2, literal_context_lut, ctx_map,
+                arena->literal_enc.depths_, arena->literal_enc.bits_);
+            EmitLiteralsCtxSlice64(&bs, &input[0], chunk - len1,
+                &prev_byte, &prev_byte2, literal_context_lut, ctx_map,
+                arena->literal_enc.depths_, arena->literal_enc.bits_);
+          }
+        }
+      }
+      pos += copy_len;
+      if (copy_len != 0u) {
+        prev_byte2 = input[(pos - 2u) & mask];
+        prev_byte = input[(pos - 1u) & mask];
+        if (cmd_code >= 128u) {
+          const size_t dist_code = cmd.dist_prefix_ & 0x3FFu;
+          size_t d_ix;
+          if (BROTLI_PREDICT_FALSE(arena->distance_enc.block_len_ == 0u)) {
+            const size_t b_ix = ++arena->distance_enc.block_ix_;
+            const uint32_t blen = arena->distance_enc.block_lengths_[b_ix];
+            const uint8_t btype = arena->distance_enc.block_types_[b_ix];
+            arena->distance_enc.block_len_ = blen;
+            arena->distance_enc.entropy_ix_ =
+                (mb->distance_context_map_size == 0u) ?
+                ((size_t)btype * arena->distance_enc.histogram_length_) :
+                ((size_t)btype << BROTLI_DISTANCE_CONTEXT_BITS);
+            EmitBlockSwitch64(
+                &bs, &arena->distance_enc.block_split_code_, blen, btype);
+          }
+          --arena->distance_enc.block_len_;
+          if (mb->distance_context_map_size == 0u) {
+            d_ix = arena->distance_enc.entropy_ix_ + dist_code;
+          } else {
+            const size_t histo_ix = mb->distance_context_map[
+                arena->distance_enc.entropy_ix_ + CommandDistanceContext(&cmd)];
+            d_ix = histo_ix * arena->distance_enc.histogram_length_ + dist_code;
+          }
+          {
+            const uint32_t d_depth = arena->distance_enc.depths_[d_ix];
+            const uint64_t d_val = (uint64_t)arena->distance_enc.bits_[d_ix] |
+                ((uint64_t)cmd.dist_extra_ << d_depth);
+            BitBufPutNorm64(
+                &bs, d_depth + (uint32_t)(cmd.dist_prefix_ >> 10), d_val);
+          }
+        }
+      }
+    }
+  }
+
+  BitBufFinish64(&bs, storage_ix, storage);
+}
+
+#endif  /* (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN) */
 
 void BrotliStoreMetaBlock(MemoryManager* m,
     const uint8_t* input, size_t start_pos, size_t length, size_t mask,
@@ -1018,16 +1594,18 @@ void BrotliStoreMetaBlock(MemoryManager* m,
   }
 
   {
-    uint8_t is_base64_histogram[256] = {0};
+    uint8_t* is_base64_histogram = arena->context_map_arena.depths;
     size_t max_type_id = BROTLI_MIN(size_t, mb->literal_split.num_types, 256);
     size_t type_id;
+    memset(is_base64_histogram, 0, 256);
     for (type_id = 0; type_id < max_type_id; ++type_id) {
       if (mb->literal_is_base64[type_id >> 3] & (1u << (type_id & 7))) {
         if (mb->literal_context_map) {
           size_t j;
           for (j = 0; j < (1u << BROTLI_LITERAL_CONTEXT_BITS); ++j) {
             uint32_t b64_histo_id =
-                mb->literal_context_map[(type_id << BROTLI_LITERAL_CONTEXT_BITS) + j];
+                mb->literal_context_map[
+                    (type_id << BROTLI_LITERAL_CONTEXT_BITS) + j];
             if (b64_histo_id < 256) {
               is_base64_histogram[b64_histo_id] = 1;
             }
@@ -1059,48 +1637,57 @@ void BrotliStoreMetaBlock(MemoryManager* m,
   if (BROTLI_IS_OOM(m)) return;
   BROTLI_FREE(m, tree);
 
-  for (i = 0; i < n_commands; ++i) {
-    const Command cmd = commands[i];
-    size_t cmd_code = cmd.cmd_prefix_;
-    StoreSymbol(command_enc, cmd_code, storage_ix, storage);
-    StoreCommandExtra(&cmd, storage_ix, storage);
-    if (mb->literal_context_map_size == 0) {
-      size_t j;
-      for (j = cmd.insert_len_; j != 0; --j) {
-        StoreSymbol(literal_enc, input[pos & mask], storage_ix, storage);
-        ++pos;
-      }
-    } else {
-      size_t j;
-      for (j = cmd.insert_len_; j != 0; --j) {
-        size_t context =
-            BROTLI_CONTEXT(prev_byte, prev_byte2, literal_context_lut);
-        uint8_t literal = input[pos & mask];
-        StoreSymbolWithContext(literal_enc, literal, context,
-            mb->literal_context_map, storage_ix, storage,
-            BROTLI_LITERAL_CONTEXT_BITS);
-        prev_byte2 = prev_byte;
-        prev_byte = literal;
-        ++pos;
-      }
-    }
-    pos += CommandCopyLen(&cmd);
-    if (CommandCopyLen(&cmd)) {
-      prev_byte2 = input[(pos - 2) & mask];
-      prev_byte = input[(pos - 1) & mask];
-      if (cmd.cmd_prefix_ >= 128) {
-        size_t dist_code = cmd.dist_prefix_ & 0x3FF;
-        uint32_t distnumextra = cmd.dist_prefix_ >> 10;
-        uint64_t distextra = cmd.dist_extra_;
-        if (mb->distance_context_map_size == 0) {
-          StoreSymbol(distance_enc, dist_code, storage_ix, storage);
-        } else {
-          size_t context = CommandDistanceContext(&cmd);
-          StoreSymbolWithContext(distance_enc, dist_code, context,
-              mb->distance_context_map, storage_ix, storage,
-              BROTLI_DISTANCE_CONTEXT_BITS);
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+  if (BROTLI_PREDICT_TRUE(n_commands > 1u)) {
+    StoreMetaBlockCommands64(input, pos, mask, prev_byte, prev_byte2,
+        literal_context_lut, commands, n_commands, mb, arena,
+        storage_ix, storage);
+  } else
+#endif
+  {
+    for (i = 0; i < n_commands; ++i) {
+      const Command cmd = commands[i];
+      size_t cmd_code = cmd.cmd_prefix_;
+      StoreSymbol(command_enc, cmd_code, storage_ix, storage);
+      StoreCommandExtra(&cmd, storage_ix, storage);
+      if (mb->literal_context_map_size == 0) {
+        size_t j;
+        for (j = cmd.insert_len_; j != 0; --j) {
+          StoreSymbol(literal_enc, input[pos & mask], storage_ix, storage);
+          ++pos;
         }
-        BrotliWriteBits(distnumextra, distextra, storage_ix, storage);
+      } else {
+        size_t j;
+        for (j = cmd.insert_len_; j != 0; --j) {
+          size_t context =
+              BROTLI_CONTEXT(prev_byte, prev_byte2, literal_context_lut);
+          uint8_t literal = input[pos & mask];
+          StoreSymbolWithContext(literal_enc, literal, context,
+              mb->literal_context_map, storage_ix, storage,
+              BROTLI_LITERAL_CONTEXT_BITS);
+          prev_byte2 = prev_byte;
+          prev_byte = literal;
+          ++pos;
+        }
+      }
+      pos += CommandCopyLen(&cmd);
+      if (CommandCopyLen(&cmd)) {
+        prev_byte2 = input[(pos - 2) & mask];
+        prev_byte = input[(pos - 1) & mask];
+        if (cmd.cmd_prefix_ >= 128) {
+          size_t dist_code = cmd.dist_prefix_ & 0x3FF;
+          uint32_t distnumextra = cmd.dist_prefix_ >> 10;
+          uint64_t distextra = cmd.dist_extra_;
+          if (mb->distance_context_map_size == 0) {
+            StoreSymbol(distance_enc, dist_code, storage_ix, storage);
+          } else {
+            size_t context = CommandDistanceContext(&cmd);
+            StoreSymbolWithContext(distance_enc, dist_code, context,
+                mb->distance_context_map, storage_ix, storage,
+                BROTLI_DISTANCE_CONTEXT_BITS);
+          }
+          BrotliWriteBits(distnumextra, distextra, storage_ix, storage);
+        }
       }
     }
   }
@@ -1113,14 +1700,14 @@ void BrotliStoreMetaBlock(MemoryManager* m,
   }
 }
 
-static void BuildHistograms(const uint8_t* input,
-                            size_t start_pos,
-                            size_t mask,
-                            const Command* commands,
-                            size_t n_commands,
-                            HistogramLiteral* lit_histo,
-                            HistogramCommand* cmd_histo,
-                            HistogramDistance* dist_histo) {
+static BROTLI_INLINE void BuildHistograms(const uint8_t* input,
+                                          size_t start_pos,
+                                          size_t mask,
+                                          const Command* commands,
+                                          size_t n_commands,
+                                          HistogramLiteral* lit_histo,
+                                          HistogramCommand* cmd_histo,
+                                          HistogramDistance* dist_histo) {
   size_t pos = start_pos;
   size_t i;
   for (i = 0; i < n_commands; ++i) {
@@ -1138,7 +1725,235 @@ static void BuildHistograms(const uint8_t* input,
   }
 }
 
-static void StoreDataWithHuffmanCodes(const uint8_t* input,
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+static BROTLI_INLINE void BuildHistogramsFast64(
+    const uint8_t* BROTLI_RESTRICT input,
+    size_t start_pos,
+    size_t mask,
+    const Command* BROTLI_RESTRICT commands,
+    size_t n_commands,
+    HistogramLiteral* BROTLI_RESTRICT lit_histo,
+    HistogramCommand* BROTLI_RESTRICT cmd_histo,
+    HistogramDistance* BROTLI_RESTRICT dist_histo) {
+  size_t pos = start_pos;
+  size_t i;
+  cmd_histo->total_count_ += n_commands;
+  for (i = 0; i < n_commands; ++i) {
+    const Command cmd = commands[i];
+    size_t j = cmd.insert_len_;
+    const uint32_t copy_len = CommandCopyLen(&cmd);
+    ++cmd_histo->data_[cmd.cmd_prefix_];
+    lit_histo->total_count_ += j;
+    if (j >= 4u && (pos & mask) + j <= mask + 1u) {
+      const uint8_t* p = &input[pos & mask];
+      pos += j;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+      while (j >= 4u) {
+        ++lit_histo->data_[p[0]];
+        ++lit_histo->data_[p[1]];
+        ++lit_histo->data_[p[2]];
+        ++lit_histo->data_[p[3]];
+        p += 4;
+        j -= 4u;
+      }
+      while (j != 0u) {
+        ++lit_histo->data_[*p++];
+        --j;
+      }
+    } else {
+      for (; j != 0u; --j) {
+        ++lit_histo->data_[input[pos & mask]];
+        ++pos;
+      }
+    }
+    pos += copy_len;
+    if (copy_len != 0u && cmd.cmd_prefix_ >= 128u) {
+      ++dist_histo->data_[cmd.dist_prefix_ & 0x3FFu];
+      ++dist_histo->total_count_;
+    }
+  }
+}
+#endif
+
+/* TODO(eustas): pull alloc/dealloc to caller? */
+typedef struct MetablockArena {
+  HistogramLiteral lit_histo;
+  HistogramCommand cmd_histo;
+  HistogramDistance dist_histo;
+  /* TODO(eustas): merge bits and depth? */
+  uint8_t lit_depth[BROTLI_NUM_LITERAL_SYMBOLS];
+  uint16_t lit_bits[BROTLI_NUM_LITERAL_SYMBOLS];
+  uint8_t cmd_depth[BROTLI_NUM_COMMAND_SYMBOLS];
+  uint16_t cmd_bits[BROTLI_NUM_COMMAND_SYMBOLS];
+  uint8_t dist_depth[MAX_SIMPLE_DISTANCE_ALPHABET_SIZE];
+  uint16_t dist_bits[MAX_SIMPLE_DISTANCE_ALPHABET_SIZE];
+  HuffmanTree tree[MAX_HUFFMAN_TREE_SIZE];
+} MetablockArena;
+
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+/* arena->dist_histo.total_count_ carries mode:
+   0 = Fast static (<=128 cmds), 1 = Trivial (depth<=15), >=2 = Fast dynamic */
+static BROTLI_NOINLINE void StoreDataWithHuffmanCodes(
+    MetablockArena* BROTLI_RESTRICT arena,
+    const uint8_t* BROTLI_RESTRICT input,
+    size_t pos,
+    size_t mask,
+    const Command* BROTLI_RESTRICT commands,
+    size_t n_commands,
+    size_t* BROTLI_RESTRICT storage_ix,
+    uint8_t* BROTLI_RESTRICT storage) {
+  const size_t mode = arena->dist_histo.total_count_;
+  BROTLI_BOOL is_4x_lit = BROTLI_TRUE;
+  {
+    size_t k;
+    uint32_t max_lit_d = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (k = 0; k < BROTLI_NUM_LITERAL_SYMBOLS; ++k) {
+      if (arena->lit_histo.data_[k] != 0u) {
+        const uint32_t d = arena->lit_depth[k];
+        arena->lit_histo.data_[k] = (uint32_t)arena->lit_bits[k] | (d << 16);
+        if (d > max_lit_d) max_lit_d = d;
+      }
+    }
+    if (mode != 0u) {
+      const size_t dist_lim = (mode == 1u) ?
+          (size_t)MAX_SIMPLE_DISTANCE_ALPHABET_SIZE : (mode >> 1);
+      if (mode == 1u) {
+        is_4x_lit = TO_BROTLI_BOOL(max_lit_d <= 14u);
+      }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+      for (k = 0; k < BROTLI_NUM_COMMAND_SYMBOLS; ++k) {
+        if (arena->cmd_histo.data_[k] != 0u) {
+          arena->cmd_histo.data_[k] = (uint32_t)arena->cmd_bits[k] |
+              ((uint32_t)arena->cmd_depth[k] << 16);
+        }
+      }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+      for (k = 0; k < dist_lim; ++k) {
+        if (arena->dist_histo.data_[k] != 0u) {
+          arena->dist_histo.data_[k] = (uint32_t)arena->dist_bits[k] |
+              ((uint32_t)arena->dist_depth[k] << 16);
+        }
+      }
+    }
+  }
+  {
+    BitStreamState64 bs;
+    const Command* cmd_p = commands;
+    const Command* const cmd_end = commands + n_commands;
+    BitBufInit64(&bs, *storage_ix, storage);
+    if (BROTLI_PREDICT_FALSE(mode == 0u)) {
+      for (; cmd_p != cmd_end; ++cmd_p) {
+        const Command cmd = *cmd_p;
+        const uint32_t cmd_code = cmd.cmd_prefix_;
+        const uint32_t copy_len = CommandCopyLen(&cmd);
+        EmitCommandAndExtra64(&bs, &cmd, cmd_code,
+            kStaticCommandCodeDepth[cmd_code], kStaticCommandCodeBits[cmd_code]);
+        if (cmd.insert_len_ != 0u) {
+          const size_t ins_len = cmd.insert_len_;
+          const size_t masked = pos & mask;
+          pos += ins_len;
+          if (BROTLI_PREDICT_TRUE(masked + ins_len <= mask + 1u)) {
+            EmitLiteralsPacked4xSlice64(
+                &bs, &input[masked], ins_len, arena->lit_histo.data_);
+          } else {
+            const size_t len1 = mask + 1u - masked;
+            EmitLiteralsPacked4xSlice64(
+                &bs, &input[masked], len1, arena->lit_histo.data_);
+            EmitLiteralsPacked4xSlice64(
+                &bs, &input[0], ins_len - len1, arena->lit_histo.data_);
+          }
+        }
+        pos += copy_len;
+        if (copy_len != 0u && cmd_code >= 128u) {
+          const uint32_t dist_code = cmd.dist_prefix_ & 0x3FFu;
+          const uint32_t d_depth = kStaticDistanceCodeDepth[dist_code];
+          const uint64_t d_val = (uint64_t)kStaticDistanceCodeBits[dist_code] |
+              ((uint64_t)cmd.dist_extra_ << d_depth);
+          BitBufPutNorm64(
+              &bs, d_depth + (uint32_t)(cmd.dist_prefix_ >> 10), d_val);
+        }
+      }
+    } else if (is_4x_lit) {
+      for (; cmd_p != cmd_end; ++cmd_p) {
+        const Command cmd = *cmd_p;
+        const uint32_t cmd_code = cmd.cmd_prefix_;
+        const uint32_t cc = arena->cmd_histo.data_[cmd_code];
+        const uint32_t copy_len = CommandCopyLen(&cmd);
+        EmitCommandAndExtra64(&bs, &cmd, cmd_code, cc >> 16, (uint16_t)cc);
+        if (cmd.insert_len_ != 0u) {
+          const size_t ins_len = cmd.insert_len_;
+          const size_t masked = pos & mask;
+          pos += ins_len;
+          if (BROTLI_PREDICT_TRUE(masked + ins_len <= mask + 1u)) {
+            EmitLiteralsPacked4xSlice64(
+                &bs, &input[masked], ins_len, arena->lit_histo.data_);
+          } else {
+            const size_t len1 = mask + 1u - masked;
+            EmitLiteralsPacked4xSlice64(
+                &bs, &input[masked], len1, arena->lit_histo.data_);
+            EmitLiteralsPacked4xSlice64(
+                &bs, &input[0], ins_len - len1, arena->lit_histo.data_);
+          }
+        }
+        pos += copy_len;
+        if (copy_len != 0u && cmd_code >= 128u) {
+          const uint32_t dist_code = cmd.dist_prefix_ & 0x3FFu;
+          const uint32_t dc = arena->dist_histo.data_[dist_code];
+          const uint32_t d_depth = dc >> 16;
+          const uint64_t d_val =
+              (uint64_t)(uint16_t)dc | ((uint64_t)cmd.dist_extra_ << d_depth);
+          BitBufPutNorm64(
+              &bs, d_depth + (uint32_t)(cmd.dist_prefix_ >> 10), d_val);
+        }
+      }
+    } else {
+      for (; cmd_p != cmd_end; ++cmd_p) {
+        const Command cmd = *cmd_p;
+        const uint32_t cmd_code = cmd.cmd_prefix_;
+        const uint32_t cc = arena->cmd_histo.data_[cmd_code];
+        const uint32_t copy_len = CommandCopyLen(&cmd);
+        EmitCommandAndExtra64(&bs, &cmd, cmd_code, cc >> 16, (uint16_t)cc);
+        if (cmd.insert_len_ != 0u) {
+          const size_t ins_len = cmd.insert_len_;
+          const size_t masked = pos & mask;
+          pos += ins_len;
+          if (BROTLI_PREDICT_TRUE(masked + ins_len <= mask + 1u)) {
+            EmitLiteralsPacked3xSlice64(
+                &bs, &input[masked], ins_len, arena->lit_histo.data_);
+          } else {
+            const size_t len1 = mask + 1u - masked;
+            EmitLiteralsPacked3xSlice64(
+                &bs, &input[masked], len1, arena->lit_histo.data_);
+            EmitLiteralsPacked3xSlice64(
+                &bs, &input[0], ins_len - len1, arena->lit_histo.data_);
+          }
+        }
+        pos += copy_len;
+        if (copy_len != 0u && cmd_code >= 128u) {
+          const uint32_t dist_code = cmd.dist_prefix_ & 0x3FFu;
+          const uint32_t dc = arena->dist_histo.data_[dist_code];
+          const uint32_t d_depth = dc >> 16;
+          const uint64_t d_val =
+              (uint64_t)(uint16_t)dc | ((uint64_t)cmd.dist_extra_ << d_depth);
+          BitBufPutNorm64(
+              &bs, d_depth + (uint32_t)(cmd.dist_prefix_ >> 10), d_val);
+        }
+      }
+    }
+    BitBufFinish64(&bs, storage_ix, storage);
+  }
+}
+#else
+static BROTLI_NOINLINE void StoreDataWithHuffmanCodes(const uint8_t* input,
                                       size_t start_pos,
                                       size_t mask,
                                       const Command* commands,
@@ -1177,21 +1992,7 @@ static void StoreDataWithHuffmanCodes(const uint8_t* input,
     }
   }
 }
-
-/* TODO(eustas): pull alloc/dealloc to caller? */
-typedef struct MetablockArena {
-  HistogramLiteral lit_histo;
-  HistogramCommand cmd_histo;
-  HistogramDistance dist_histo;
-  /* TODO(eustas): merge bits and depth? */
-  uint8_t lit_depth[BROTLI_NUM_LITERAL_SYMBOLS];
-  uint16_t lit_bits[BROTLI_NUM_LITERAL_SYMBOLS];
-  uint8_t cmd_depth[BROTLI_NUM_COMMAND_SYMBOLS];
-  uint16_t cmd_bits[BROTLI_NUM_COMMAND_SYMBOLS];
-  uint8_t dist_depth[MAX_SIMPLE_DISTANCE_ALPHABET_SIZE];
-  uint16_t dist_bits[MAX_SIMPLE_DISTANCE_ALPHABET_SIZE];
-  HuffmanTree tree[MAX_HUFFMAN_TREE_SIZE];
-} MetablockArena;
+#endif
 
 void BrotliStoreMetaBlockTrivial(MemoryManager* m,
     const uint8_t* input, size_t start_pos, size_t length, size_t mask,
@@ -1226,11 +2027,17 @@ void BrotliStoreMetaBlockTrivial(MemoryManager* m,
                            num_distance_symbols, arena->tree,
                            arena->dist_depth, arena->dist_bits,
                            storage_ix, storage);
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+  arena->dist_histo.total_count_ = 1u;
+  StoreDataWithHuffmanCodes(arena, input, start_pos, mask, commands,
+                            n_commands, storage_ix, storage);
+#else
   StoreDataWithHuffmanCodes(input, start_pos, mask, commands,
                             n_commands, arena->lit_depth, arena->lit_bits,
                             arena->cmd_depth, arena->cmd_bits,
                             arena->dist_depth, arena->dist_bits,
                             storage_ix, storage);
+#endif
   BROTLI_FREE(m, arena);
   if (is_last) {
     JumpToByteBoundary(storage_ix, storage);
@@ -1253,18 +2060,19 @@ void BrotliStoreMetaBlockFast(MemoryManager* m,
   BrotliWriteBits(13, 0, storage_ix, storage);
 
   if (n_commands <= 128) {
-    uint32_t histogram[BROTLI_NUM_LITERAL_SYMBOLS] = { 0 };
+    uint32_t* BROTLI_RESTRICT const histogram = arena->lit_histo.data_;
     size_t pos = start_pos;
     size_t num_literals = 0;
     size_t i;
+    memset(histogram, 0, sizeof(arena->lit_histo.data_));
     for (i = 0; i < n_commands; ++i) {
       const Command cmd = commands[i];
-      size_t j;
-      for (j = cmd.insert_len_; j != 0; --j) {
+      size_t j = cmd.insert_len_;
+      num_literals += j;
+      for (; j != 0; --j) {
         ++histogram[input[pos & mask]];
         ++pos;
       }
-      num_literals += cmd.insert_len_;
       pos += CommandCopyLen(&cmd);
     }
     BrotliBuildAndStoreHuffmanTreeFast(arena->tree, histogram, num_literals,
@@ -1273,6 +2081,11 @@ void BrotliStoreMetaBlockFast(MemoryManager* m,
                                        storage_ix, storage);
     StoreStaticCommandHuffmanTree(storage_ix, storage);
     StoreStaticDistanceHuffmanTree(storage_ix, storage);
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+    arena->dist_histo.total_count_ = 0u;
+    StoreDataWithHuffmanCodes(arena, input, start_pos, mask, commands,
+                              n_commands, storage_ix, storage);
+#else
     StoreDataWithHuffmanCodes(input, start_pos, mask, commands,
                               n_commands, arena->lit_depth, arena->lit_bits,
                               kStaticCommandCodeDepth,
@@ -1280,12 +2093,19 @@ void BrotliStoreMetaBlockFast(MemoryManager* m,
                               kStaticDistanceCodeDepth,
                               kStaticDistanceCodeBits,
                               storage_ix, storage);
+#endif
   } else {
     HistogramClearLiteral(&arena->lit_histo);
     HistogramClearCommand(&arena->cmd_histo);
     HistogramClearDistance(&arena->dist_histo);
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+    BuildHistogramsFast64(input, start_pos, mask, commands, n_commands,
+                          &arena->lit_histo, &arena->cmd_histo,
+                          &arena->dist_histo);
+#else
     BuildHistograms(input, start_pos, mask, commands, n_commands,
                     &arena->lit_histo, &arena->cmd_histo, &arena->dist_histo);
+#endif
     BrotliBuildAndStoreHuffmanTreeFast(arena->tree, arena->lit_histo.data_,
                                        arena->lit_histo.total_count_,
                                        /* max_bits = */ 8,
@@ -1302,13 +2122,18 @@ void BrotliStoreMetaBlockFast(MemoryManager* m,
                                        distance_alphabet_bits,
                                        arena->dist_depth, arena->dist_bits,
                                        storage_ix, storage);
+#if (BROTLI_64_BITS) && (BROTLI_LITTLE_ENDIAN)
+    arena->dist_histo.total_count_ = ((size_t)num_distance_symbols << 1) | 2u;
+    StoreDataWithHuffmanCodes(arena, input, start_pos, mask, commands,
+                              n_commands, storage_ix, storage);
+#else
     StoreDataWithHuffmanCodes(input, start_pos, mask, commands,
                               n_commands, arena->lit_depth, arena->lit_bits,
                               arena->cmd_depth, arena->cmd_bits,
                               arena->dist_depth, arena->dist_bits,
                               storage_ix, storage);
+#endif
   }
-
   BROTLI_FREE(m, arena);
 
   if (is_last) {

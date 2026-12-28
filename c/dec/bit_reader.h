@@ -18,12 +18,17 @@ extern "C" {
 
 #define BROTLI_SHORT_FILL_BIT_WINDOW_READ (sizeof(brotli_reg_t) >> 1)
 
-/* 162 bits + 7 bytes */
-#define BROTLI_FAST_INPUT_SLACK 28
+/* 162 bits + up to 11 bytes slack for 64-bit unaligned refills */
+#define BROTLI_FAST_INPUT_SLACK 32
 
 BROTLI_INTERNAL extern const brotli_reg_t kBrotliBitMask[33];
 
 static BROTLI_INLINE brotli_reg_t BitMask(brotli_reg_t n) {
+#if (BROTLI_64_BITS)
+  /* On 64-bit targets, 0 <= n <= 32 is strictly less than 64; computing the
+     mask via shift avoids kBrotliBitMask loads and array bounds checks. */
+  return ~(~((brotli_reg_t)0) << (n & 63u));
+#else
   if (BROTLI_IS_CONSTANT(n) || BROTLI_HAS_UBFX) {
     /* Masking with this expression turns to a single
        "Unsigned Bit Field Extract" UBFX instruction on ARM. */
@@ -31,6 +36,7 @@ static BROTLI_INLINE brotli_reg_t BitMask(brotli_reg_t n) {
   } else {
     return kBrotliBitMask[n];
   }
+#endif
 }
 
 typedef struct {
@@ -190,6 +196,19 @@ static BROTLI_INLINE void BrotliFillBitWindow(
 static BROTLI_INLINE void BrotliFillBitWindow16(BrotliBitReader* const br) {
   BrotliFillBitWindow(br, 17);
 }
+
+#if (BROTLI_64_BITS) && (BROTLI_UNALIGNED_READ_FAST) && (BROTLI_LITTLE_ENDIAN)
+/* Branchless 64-bit refill: guarantees bit_pos_ in [56..64].
+   Precondition: br->next_in < br->guard_in. */
+static BROTLI_INLINE void BrotliFillBitWindow56(BrotliBitReader* const br) {
+  brotli_reg_t bit_pos = br->bit_pos_;
+  if (BROTLI_PREDICT_TRUE(bit_pos < 64u)) {
+    br->val_ |= BROTLI_UNALIGNED_LOAD64LE(br->next_in) << bit_pos;
+    br->next_in += 7u - (bit_pos >> 3);
+    br->bit_pos_ = bit_pos | 56u;
+  }
+}
+#endif
 
 /* Tries to pull one byte of input to accumulator.
    Returns BROTLI_FALSE if there is no input available. */
@@ -401,6 +420,9 @@ BROTLI_UNUSED_FUNCTION void BrotliBitReaderSuppressUnusedFunctions(void) {
   BROTLI_UNUSED(&BrotliCheckInputAmount);
   BROTLI_UNUSED(&BrotliCopyBytes);
   BROTLI_UNUSED(&BrotliFillBitWindow16);
+#if (BROTLI_64_BITS) && (BROTLI_UNALIGNED_READ_FAST) && (BROTLI_LITTLE_ENDIAN)
+  BROTLI_UNUSED(&BrotliFillBitWindow56);
+#endif
   BROTLI_UNUSED(&BrotliGet16BitsUnmasked);
   BROTLI_UNUSED(&BrotliGetBits);
   BROTLI_UNUSED(&BrotliGetRemainingBytes);
