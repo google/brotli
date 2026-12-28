@@ -59,6 +59,7 @@ static size_t RemainingInputBlockSize(BrotliEncoderState* s) {
 
 BROTLI_BOOL BrotliEncoderSetParameter(
     BrotliEncoderState* state, BrotliEncoderParameter p, uint32_t value) {
+  if (!state) return BROTLI_FALSE;
   /* Changing parameters on the fly is not implemented yet. */
   if (state->is_initialized_) return BROTLI_FALSE;
   /* TODO(eustas): Validate/clamp parameters here. */
@@ -1309,12 +1310,18 @@ BROTLI_BOOL BrotliEncoderCompress(
     int quality, int lgwin, BrotliEncoderMode mode, size_t input_size,
     const uint8_t input_buffer[BROTLI_ARRAY_PARAM(input_size)],
     size_t* encoded_size,
-    uint8_t encoded_buffer[BROTLI_ARRAY_PARAM(*encoded_size)]) {
+    uint8_t* encoded_buffer) {
   BrotliEncoderState* s;
-  size_t out_size = *encoded_size;
+  size_t out_size;
   const uint8_t* input_start = input_buffer;
   uint8_t* output_start = encoded_buffer;
   size_t max_out_size = BrotliEncoderMaxCompressedSize(input_size);
+  if (!encoded_size) return BROTLI_FALSE;
+  out_size = *encoded_size;
+  if (!encoded_buffer || (input_size != 0 && !input_buffer)) {
+    *encoded_size = 0;
+    return BROTLI_FALSE;
+  }
   if (out_size == 0) {
     /* Output buffer needs at least one byte. */
     return BROTLI_FALSE;
@@ -1647,6 +1654,25 @@ BROTLI_BOOL BrotliEncoderCompressStream(
     BrotliEncoderState* s, BrotliEncoderOperation op, size_t* available_in,
     const uint8_t** next_in, size_t* available_out, uint8_t** next_out,
     size_t* total_out) {
+  const uint8_t* dummy_next_in = 0;
+  uint8_t* dummy_next_out = 0;
+  /* Validate arguments before initializing the encoder, so that a
+     rejected call neither consumes input nor mutates encoder state
+     (in particular, parameters remain configurable afterwards).
+     An unrecognized operation must be rejected here: the processing
+     loop below would otherwise spin without making progress. */
+  if (!s || !available_in || !available_out) return BROTLI_FALSE;
+  if (op != BROTLI_OPERATION_PROCESS && op != BROTLI_OPERATION_FLUSH &&
+      op != BROTLI_OPERATION_FINISH &&
+      op != BROTLI_OPERATION_EMIT_METADATA) {
+    return BROTLI_FALSE;
+  }
+  if ((*available_in != 0 && (!next_in || !*next_in)) ||
+      (*available_out != 0 && (!next_out || !*next_out))) {
+    return BROTLI_FALSE;
+  }
+  if (!next_in) next_in = &dummy_next_in;
+  if (!next_out) next_out = &dummy_next_out;
   if (!EnsureInitialized(s)) return BROTLI_FALSE;
 
   /* Unfinished metadata block; check requirements. */
@@ -1734,17 +1760,25 @@ BROTLI_BOOL BrotliEncoderCompressStream(
 }
 
 BROTLI_BOOL BrotliEncoderIsFinished(BrotliEncoderState* s) {
+  if (!s) return BROTLI_FALSE;
   return TO_BROTLI_BOOL(s->stream_state_ == BROTLI_STREAM_FINISHED &&
       !BrotliEncoderHasMoreOutput(s));
 }
 
 BROTLI_BOOL BrotliEncoderHasMoreOutput(BrotliEncoderState* s) {
+  if (!s) return BROTLI_FALSE;
   return TO_BROTLI_BOOL(s->available_out_ != 0);
 }
 
 const uint8_t* BrotliEncoderTakeOutput(BrotliEncoderState* s, size_t* size) {
-  size_t consumed_size = s->available_out_;
-  uint8_t* result = s->next_out_;
+  size_t consumed_size;
+  uint8_t* result;
+  if (!s || !size) {
+    if (size) *size = 0;
+    return 0;
+  }
+  consumed_size = s->available_out_;
+  result = s->next_out_;
   if (*size) {
     consumed_size = BROTLI_MIN(size_t, *size, s->available_out_);
   }
@@ -1776,6 +1810,9 @@ BrotliEncoderPreparedDictionary* BrotliEncoderPrepareDictionary(
   type_is_known |= (type == BROTLI_SHARED_DICTIONARY_SERIALIZED);
 #endif  /* BROTLI_EXPERIMENTAL */
   if (!type_is_known) {
+    return NULL;
+  }
+  if (size != 0 && !data) {
     return NULL;
   }
   managed_dictionary =
@@ -1842,11 +1879,14 @@ BROTLI_BOOL BROTLI_COLD BrotliEncoderAttachPreparedDictionary(
     const BrotliEncoderPreparedDictionary* dictionary) {
   /* First field of dictionary structs */
   const BrotliEncoderPreparedDictionary* dict = dictionary;
-  uint32_t magic = *((const uint32_t*)dict);
+  uint32_t magic;
   SharedEncoderDictionary* current = NULL;
+  if (!state || !dictionary) return BROTLI_FALSE;
+  magic = *((const uint32_t*)dict);
   if (magic == kManagedDictionaryMagic) {
     /* Unwrap managed dictionary. */
     ManagedDictionary* managed_dictionary = (ManagedDictionary*)dict;
+    if (!managed_dictionary->dictionary) return BROTLI_FALSE;
     magic = *managed_dictionary->dictionary;
     dict = (BrotliEncoderPreparedDictionary*)managed_dictionary->dictionary;
   }
@@ -1873,17 +1913,31 @@ BROTLI_BOOL BROTLI_COLD BrotliEncoderAttachPreparedDictionary(
         attached->contextual.dict[0]->hash_table_lengths ==
         kStaticDictionaryHashLengths;
     size_t i;
+    size_t num_chunks_before;
+    size_t total_size_before;
+    int max_quality_before;
     if (state->is_initialized_) return BROTLI_FALSE;
+    /* Check compatibility before mutating the encoder, and roll back
+       on failure: a rejected dictionary must not leave compound
+       chunks attached or lower the quality cap. */
+    if (!new_default && !was_default) return BROTLI_FALSE;
+    num_chunks_before = current->compound.num_chunks;
+    total_size_before = current->compound.total_size;
+    max_quality_before = current->max_quality;
     current->max_quality =
         BROTLI_MIN(int, current->max_quality, attached->max_quality);
     for (i = 0; i < attached->compound.num_chunks; i++) {
       if (!AttachPreparedDictionary(&current->compound,
           attached->compound.chunks[i])) {
+        current->compound.num_chunks = num_chunks_before;
+        current->compound.total_size = total_size_before;
+        current->compound.chunk_offsets[num_chunks_before] =
+            total_size_before;
+        current->max_quality = max_quality_before;
         return BROTLI_FALSE;
       }
     }
     if (!new_default) {
-      if (!was_default) return BROTLI_FALSE;
       /* Copy by value, but then set num_instances_ to 0 because their memory
       is managed by attached, not by current */
       current->contextual = attached->contextual;
@@ -1967,10 +2021,13 @@ size_t BROTLI_COLD BrotliEncoderGetPreparedDictionarySize(
     const BrotliEncoderPreparedDictionary* prepared_dictionary) {
   /* First field of dictionary structs */
   const BrotliEncoderPreparedDictionary* prepared = prepared_dictionary;
-  uint32_t magic = *((const uint32_t*)prepared);
+  uint32_t magic;
   size_t overhead = 0;
+  if (!prepared_dictionary) return 0;
+  magic = *((const uint32_t*)prepared);
   if (magic == kManagedDictionaryMagic) {
     const ManagedDictionary* managed = (const ManagedDictionary*)prepared;
+    if (!managed->dictionary) return 0;
     overhead = sizeof(ManagedDictionary);
     magic = *managed->dictionary;
     prepared = (const BrotliEncoderPreparedDictionary*)managed->dictionary;

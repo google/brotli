@@ -179,13 +179,15 @@ BROTLI_BOOL AttachPreparedDictionary(
   size_t length = 0;
   size_t index = 0;
 
-  if (compound->num_chunks == SHARED_BROTLI_MAX_COMPOUND_DICTS) {
-    return BROTLI_FALSE;
-  }
-
   if (!dictionary) return BROTLI_FALSE;
 
   length = dictionary->source_size;
+  /* Empty dictionary is a no-op; it must not consume a chunk slot. */
+  if (length == 0) return BROTLI_TRUE;
+
+  if (compound->num_chunks == SHARED_BROTLI_MAX_COMPOUND_DICTS) {
+    return BROTLI_FALSE;
+  }
   if (length > SHARED_BROTLI_MAX_RAW_DICT_SIZE - compound->total_size) {
     return BROTLI_FALSE;
   }

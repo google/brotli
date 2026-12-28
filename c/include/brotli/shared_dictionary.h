@@ -100,6 +100,9 @@ BROTLI_COMMON_API void BrotliSharedDictionaryDestroyInstance(
  *        addressable bytes
  * @returns ::BROTLI_TRUE if provided dictionary is successfully attached
  * @returns ::BROTLI_FALSE otherwise
+ *
+ * @note Raw dictionaries larger than ::SHARED_BROTLI_MAX_RAW_DICT_SIZE
+ *       are rejected. Attaching an empty raw dictionary is a no-op.
  */
 BROTLI_COMMON_API BROTLI_BOOL BrotliSharedDictionaryAttach(
     BrotliSharedDictionary* dict, BrotliSharedDictionaryType type,

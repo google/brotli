@@ -171,6 +171,10 @@ BROTLI_DEC_API BROTLI_BOOL BrotliDecoderSetParameter(
  * @returns ::BROTLI_FALSE if dictionary is corrupted,
  *          or dictionary count limit is reached
  * @returns ::BROTLI_TRUE if dictionary is accepted / attached
+ *
+ * @note If the dictionary is rejected, decoder state is left unchanged,
+ *       so another dictionary may be attached instead. Attaching an
+ *       empty raw dictionary is a no-op.
  */
 BROTLI_DEC_API BROTLI_BOOL BrotliDecoderAttachDictionary(
     BrotliDecoderState* state, BrotliSharedDictionaryType type,
@@ -218,14 +222,16 @@ BROTLI_DEC_API void BrotliDecoderDestroyInstance(BrotliDecoderState* state);
  *                 @p decoded_buffer
  * @param decoded_buffer decompressed data destination buffer
  * @returns ::BROTLI_DECODER_RESULT_ERROR if input is corrupted, memory
- *          allocation failed, or @p decoded_buffer is not large enough;
+ *          allocation failed, @p decoded_buffer is not large enough, or
+ *          arguments are invalid (e.g. a null buffer with a non-zero
+ *          size, or a null @p decoded_size);
  * @returns ::BROTLI_DECODER_RESULT_SUCCESS otherwise
  */
 BROTLI_DEC_API BrotliDecoderResult BrotliDecoderDecompress(
     size_t encoded_size,
     const uint8_t encoded_buffer[BROTLI_ARRAY_PARAM(encoded_size)],
     size_t* decoded_size,
-    uint8_t decoded_buffer[BROTLI_ARRAY_PARAM(*decoded_size)]);
+    uint8_t* decoded_buffer);
 
 /**
  * Decompresses the input stream to the output stream.
@@ -257,7 +263,11 @@ BROTLI_DEC_API BrotliDecoderResult BrotliDecoderDecompress(
  * @param[out] total_out number of bytes decompressed so far; can be @c NULL
  * @returns ::BROTLI_DECODER_RESULT_ERROR if input is corrupted, memory
  *          allocation failed, arguments were invalid, etc.;
- *          use ::BrotliDecoderGetErrorCode to get detailed error code
+ *          use ::BrotliDecoderGetErrorCode to get detailed error code.
+ *          Invalid arguments (null @p state, @p available_in or
+ *          @p available_out, or a null buffer with a non-zero size)
+ *          consume no input and leave the decoder usable: the call may
+ *          be retried with corrected arguments
  * @returns ::BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT decoding is blocked until
  *          more input data is provided
  * @returns ::BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT decoding is blocked until
@@ -305,7 +315,8 @@ BROTLI_DEC_API BROTLI_BOOL BrotliDecoderHasMoreOutput(
  *                 @b out: amount of data pointed by returned pointer and
  *                 considered consumed; \n
  *                 out value is never greater than in value, unless it is @c 0
- * @returns pointer to output data
+ * @returns pointer to output data, or @c NULL if there is no output or
+ *          arguments are invalid
  */
 BROTLI_DEC_API const uint8_t* BrotliDecoderTakeOutput(
     BrotliDecoderState* state, size_t* size);
