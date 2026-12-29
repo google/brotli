@@ -33,6 +33,15 @@ static BROTLI_INLINE void InitHuffmanTree(HuffmanTree* self, uint32_t count,
 BROTLI_INTERNAL BROTLI_BOOL BrotliSetDepth(
     int p, HuffmanTree* pool, uint8_t* depth, int max_depth);
 
+/* Same as BrotliSetDepth(2 * n - 1, tree, depth, max_depth), for a tree as
+   BrotliCreateHuffmanTree builds it: |n| leaves, a sentinel, then the parents,
+   each behind its children; the root is the last one. So one pass from the end
+   does it, with nothing to predict.
+   Overwrites |total_count_| of the nodes; the nodes at |n| and 2 * |n| are not
+   read. */
+BROTLI_INTERNAL BROTLI_BOOL BrotliSetDepthOfSortedTree(
+    HuffmanTree* tree, size_t n, uint8_t* depth, int max_depth);
+
 /* This function will create a Huffman tree.
 
    The (data,length) contains the population counts.

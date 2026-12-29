@@ -174,7 +174,8 @@ static void FN(BlockSplitterFinishBlock)(
 
 /* Adds the next symbol to the current histogram. When the current histogram
    reaches the target size, decides on merging the block. */
-static void FN(BlockSplitterAddSymbol)(FN(BlockSplitter)* self, size_t symbol) {
+static BROTLI_INLINE void FN(BlockSplitterAddSymbol)(
+    FN(BlockSplitter)* self, size_t symbol) {
   FN(HistogramAdd)(&self->histograms_[self->curr_histogram_ix_], symbol);
   ++self->block_size_;
   if (self->block_size_ == self->target_block_size_) {

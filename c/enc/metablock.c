@@ -659,20 +659,6 @@ static void ContextBlockSplitterFinishBlock(
   }
 }
 
-/* Adds the next symbol to the current block type and context. When the
-   current block reaches the target size, decides on merging the block. */
-static void ContextBlockSplitterAddSymbol(
-    ContextBlockSplitter* self, MemoryManager* m,
-    size_t symbol, size_t context) {
-  HistogramAddLiteral(&self->histograms_[self->curr_histogram_ix_ + context],
-      symbol);
-  ++self->block_size_;
-  if (self->block_size_ == self->target_block_size_) {
-    ContextBlockSplitterFinishBlock(self, m, /* is_final = */ BROTLI_FALSE);
-    if (BROTLI_IS_OOM(m)) return;
-  }
-}
-
 static void MapStaticContexts(MemoryManager* m,
                               size_t num_contexts,
                               const uint32_t* static_context_map,
@@ -739,22 +725,50 @@ static BROTLI_INLINE void BrotliBuildMetaBlockGreedyInternal(
 
   for (i = 0; i < n_commands; ++i) {
     const Command cmd = commands[i];
-    size_t j;
+    size_t todo = cmd.insert_len_;
     BlockSplitterAddSymbolCommand(&arena->cmd_blocks, cmd.cmd_prefix_);
-    for (j = cmd.insert_len_; j != 0; --j) {
-      uint8_t literal = ringbuffer[pos & mask];
+    /* Add literals in runs that end no later than the block does. */
+    while (todo != 0) {
+      size_t len;
+      size_t j;
       if (num_contexts == 1) {
-        BlockSplitterAddSymbolLiteral(&arena->lit_blocks.plain, literal);
+        BlockSplitterLiteral* plain = &arena->lit_blocks.plain;
+        HistogramLiteral* histogram =
+            &plain->histograms_[plain->curr_histogram_ix_];
+        len = BROTLI_MIN(
+            size_t, todo, plain->target_block_size_ - plain->block_size_);
+        for (j = 0; j < len; ++j) {
+          ++histogram->data_[ringbuffer[(pos + j) & mask]];
+        }
+        histogram->total_count_ += len;
+        plain->block_size_ += len;
+        if (plain->block_size_ == plain->target_block_size_) {
+          BlockSplitterFinishBlockLiteral(plain, /* is_final = */ BROTLI_FALSE);
+        }
       } else {
-        size_t context =
-            BROTLI_CONTEXT(prev_byte, prev_byte2, literal_context_lut);
-        ContextBlockSplitterAddSymbol(&arena->lit_blocks.ctx, m, literal,
-                                      static_context_map[context]);
-        if (BROTLI_IS_OOM(m)) return;
+        ContextBlockSplitter* ctx = &arena->lit_blocks.ctx;
+        HistogramLiteral* histograms =
+            &ctx->histograms_[ctx->curr_histogram_ix_];
+        len = BROTLI_MIN(
+            size_t, todo, ctx->target_block_size_ - ctx->block_size_);
+        for (j = 0; j < len; ++j) {
+          const uint8_t literal = ringbuffer[(pos + j) & mask];
+          const size_t context =
+              BROTLI_CONTEXT(prev_byte, prev_byte2, literal_context_lut);
+          HistogramAddLiteral(
+              &histograms[static_context_map[context]], literal);
+          prev_byte2 = prev_byte;
+          prev_byte = literal;
+        }
+        ctx->block_size_ += len;
+        if (ctx->block_size_ == ctx->target_block_size_) {
+          ContextBlockSplitterFinishBlock(
+              ctx, m, /* is_final = */ BROTLI_FALSE);
+          if (BROTLI_IS_OOM(m)) return;
+        }
       }
-      prev_byte2 = prev_byte;
-      prev_byte = literal;
-      ++pos;
+      pos += len;
+      todo -= len;
     }
     pos += CommandCopyLen(&cmd);
     if (CommandCopyLen(&cmd)) {

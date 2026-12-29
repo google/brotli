@@ -41,13 +41,57 @@ BROTLI_BOOL BrotliSetDepth(
   }
 }
 
-/* Sort the root nodes, least popular first. */
-static BROTLI_INLINE BROTLI_BOOL SortHuffmanTree(
-    const HuffmanTree* v0, const HuffmanTree* v1) {
-  if (v0->total_count_ != v1->total_count_) {
-    return TO_BROTLI_BOOL(v0->total_count_ < v1->total_count_);
+/* Leaves are sorted least popular first; of equally popular ones the one with
+   the greater value goes first. They are sorted as numbers, which takes one
+   comparison of integers per step: a key has the count above the inverted
+   value. A key is stored in place of its leaf. */
+typedef char HuffmanTreeHoldsKey[sizeof(HuffmanTree) == 8 ? 1 : -1];
+
+static BROTLI_INLINE uint64_t LoadLeafKey(const HuffmanTree* items, size_t i) {
+  return BrotliUnalignedRead64(&items[i]);
+}
+
+static BROTLI_INLINE void StoreLeafKey(HuffmanTree* items, size_t i,
+                                       uint64_t key) {
+  BrotliUnalignedWrite64(&items[i], key);
+}
+
+/* Sorts |n| keys that are stored in place of |items|. */
+static void SortLeafKeys(HuffmanTree* items, const size_t n) {
+  /* The same sequence of gaps as in SortHuffmanTreeItems. */
+  int g = n < 13 ? 5 : n < 57 ? 2 : 0;
+  for (; g < 6; ++g) {
+    const size_t gap = kBrotliShellGaps[g];
+    size_t i;
+    for (i = gap; i < n; ++i) {
+      size_t j = i;
+      const uint64_t tmp = LoadLeafKey(items, i);
+      for (; j >= gap && tmp < LoadLeafKey(items, j - gap); j -= gap) {
+        StoreLeafKey(items, j, LoadLeafKey(items, j - gap));
+      }
+      StoreLeafKey(items, j, tmp);
+    }
   }
-  return TO_BROTLI_BOOL(v0->index_right_or_value_ > v1->index_right_or_value_);
+}
+
+BROTLI_BOOL BrotliSetDepthOfSortedTree(HuffmanTree* tree, size_t n,
+                                       uint8_t* depth, int max_depth) {
+  size_t p;
+  uint32_t deepest = 0;  /* It is a leaf. */
+  tree[2 * n - 1].total_count_ = 0;
+  for (p = 2 * n - 1; p > n; --p) {
+    const uint32_t level = tree[p].total_count_ + 1;
+    tree[tree[p].index_left_].total_count_ = level;
+    tree[tree[p].index_right_or_value_].total_count_ = level;
+  }
+  for (p = 0; p < n; ++p) {
+    deepest = BROTLI_MAX(uint32_t, deepest, tree[p].total_count_);
+  }
+  if (deepest > (uint32_t)max_depth) return BROTLI_FALSE;
+  for (p = 0; p < n; ++p) {
+    depth[tree[p].index_right_or_value_] = (uint8_t)tree[p].total_count_;
+  }
+  return BROTLI_TRUE;
 }
 
 /* This function will create a Huffman tree.
@@ -86,16 +130,22 @@ void BrotliCreateHuffmanTree(const uint32_t* data,
       --i;
       if (data[i]) {
         const uint32_t count = BROTLI_MAX(uint32_t, data[i], count_limit);
-        InitHuffmanTree(&tree[n++], count, -1, (int16_t)i);
+        StoreLeafKey(tree, n++, ((uint64_t)count << 16) | (0xFFFFu - i));
       }
     }
 
     if (n == 1) {
-      depth[tree[0].index_right_or_value_] = 1;  /* Only one element. */
+      /* Only one element. */
+      depth[0xFFFFu - (LoadLeafKey(tree, 0) & 0xFFFFu)] = 1;
       break;
     }
 
-    SortHuffmanTreeItems(tree, n, SortHuffmanTree);
+    SortLeafKeys(tree, n);
+    for (i = 0; i < n; ++i) {
+      const uint64_t key = LoadLeafKey(tree, i);
+      InitHuffmanTree(&tree[i], (uint32_t)(key >> 16), -1,
+                      (int16_t)(0xFFFFu - (key & 0xFFFFu)));
+    }
 
     /* The nodes are:
        [0, n): the sorted leaf nodes that we start with.
@@ -110,21 +160,18 @@ void BrotliCreateHuffmanTree(const uint32_t* data,
     i = 0;      /* Points to the next leaf node. */
     j = n + 1;  /* Points to the next non-leaf node. */
     for (k = n - 1; k != 0; --k) {
-      size_t left, right;
-      if (tree[i].total_count_ <= tree[j].total_count_) {
-        left = i;
-        ++i;
-      } else {
-        left = j;
-        ++j;
-      }
-      if (tree[i].total_count_ <= tree[j].total_count_) {
-        right = i;
-        ++i;
-      } else {
-        right = j;
-        ++j;
-      }
+      /* Which of the two is next is a coin flip, so select, do not branch. */
+      const size_t left_is_leaf =
+          tree[i].total_count_ <= tree[j].total_count_ ? 1 : 0;
+      const size_t left = left_is_leaf ? i : j;
+      size_t right_is_leaf;
+      size_t right;
+      i += left_is_leaf;
+      j += 1 - left_is_leaf;
+      right_is_leaf = tree[i].total_count_ <= tree[j].total_count_ ? 1 : 0;
+      right = right_is_leaf ? i : j;
+      i += right_is_leaf;
+      j += 1 - right_is_leaf;
 
       {
         /* The sentinel node becomes the parent node. */
@@ -138,7 +185,7 @@ void BrotliCreateHuffmanTree(const uint32_t* data,
         tree[j_end + 1] = sentinel;
       }
     }
-    if (BrotliSetDepth((int)(2 * n - 1), &tree[0], depth, tree_limit)) {
+    if (BrotliSetDepthOfSortedTree(tree, n, depth, tree_limit)) {
       /* We need to pack the Huffman tree in tree_limit bits. If this was not
          successful, add fake entities to the lowest values and retry. */
       break;
@@ -451,21 +498,18 @@ void BrotliWriteHuffmanTree(const uint8_t* depth,
   }
 }
 
-static uint16_t BrotliReverseBits(size_t num_bits, uint16_t bits) {
-  static const size_t BROTLI_MODEL("small") kLut[16] =
-  {  /* Pre-reversed 4-bit values. */
-    0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E,
-    0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07, 0x0F
-  };
-  size_t retval = kLut[bits & 0x0F];
-  size_t i;
-  for (i = 4; i < num_bits; i += 4) {
-    retval <<= 4;
-    bits = (uint16_t)(bits >> 4);
-    retval |= kLut[bits & 0x0F];
-  }
-  retval >>= ((0 - num_bits) & 0x03);
-  return (uint16_t)retval;
+/* REQUIRES: 1 <= num_bits <= 16 */
+static BROTLI_INLINE uint16_t BrotliReverseBits(size_t num_bits,
+                                                uint16_t bits) {
+  /* Reverses all 16 bits without a loop, then drops those that are not asked
+     for. Compilers know this pattern, and use a bit-reverse instruction if
+     there is one. */
+  uint32_t v = bits;
+  v = ((v & 0x5555u) << 1) | ((v >> 1) & 0x5555u);
+  v = ((v & 0x3333u) << 2) | ((v >> 2) & 0x3333u);
+  v = ((v & 0x0F0Fu) << 4) | ((v >> 4) & 0x0F0Fu);
+  v = ((v & 0x00FFu) << 8) | (v >> 8);
+  return (uint16_t)(v >> (16 - num_bits));
 }
 
 /* 0..15 are values for bits */
@@ -476,12 +520,26 @@ void BrotliConvertBitDepthsToSymbols(const uint8_t* depth,
                                      uint16_t* bits) {
   /* In Brotli, all bit depths are [1..15]
      0 bit depth means that the symbol does not exist. */
-  uint16_t bl_count[MAX_HUFFMAN_BITS] = { 0 };
+  uint16_t bl_count[MAX_HUFFMAN_BITS];
+  /* Most depths are equal to their neighbours (unused symbols have depth 0).
+     Neighbours are counted in separate tables, so that one increment does not
+     have to wait for the previous one. */
+  uint16_t counts[4][MAX_HUFFMAN_BITS] = { { 0 } };
   uint16_t next_code[MAX_HUFFMAN_BITS];
   size_t i;
   int code = 0;
-  for (i = 0; i < len; ++i) {
-    ++bl_count[depth[i]];
+  for (i = 0; i + 4 <= len; i += 4) {
+    ++counts[0][depth[i]];
+    ++counts[1][depth[i + 1]];
+    ++counts[2][depth[i + 2]];
+    ++counts[3][depth[i + 3]];
+  }
+  for (; i < len; ++i) {
+    ++counts[0][depth[i]];
+  }
+  for (i = 0; i < MAX_HUFFMAN_BITS; ++i) {
+    bl_count[i] = (uint16_t)(
+        counts[0][i] + counts[1][i] + counts[2][i] + counts[3][i]);
   }
   bl_count[0] = 0;
   next_code[0] = 0;

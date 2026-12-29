@@ -68,16 +68,46 @@ static size_t BrotliParseAsUTF8(
 BROTLI_BOOL BrotliIsMostlyUTF8(
     const uint8_t* data, const size_t pos, const size_t mask,
     const size_t length, const double min_fraction) {
+  const double threshold = min_fraction * (double)length;
   size_t size_utf8 = 0;
   size_t i = 0;
   while (i < length) {
-    int symbol;
-    size_t bytes_read =
-        BrotliParseAsUTF8(&symbol, &data[(pos + i) & mask], length - i);
-    i += bytes_read;
-    if (symbol < 0x110000) size_utf8 += bytes_read;
+    /* Stop when the rest of data does not matter. */
+    const size_t chunk_end = BROTLI_MIN(size_t, length, i + 4096);
+    if ((double)size_utf8 > threshold) return BROTLI_TRUE;
+    if ((double)(size_utf8 + (length - i)) <= threshold) return BROTLI_FALSE;
+    while (i < chunk_end) {
+      const uint8_t* next = &data[(pos + i) & mask];
+      int symbol;
+      size_t bytes_read;
+#if defined(BROTLI_TZCNT64)
+      if (length - i >= 8) {
+        /* Count valid characters, i.e. all but zeros, up to the first byte that
+           is not ASCII. */
+        const uint64_t ones = BROTLI_MAKE_UINT64_T(0x01010101, 0x01010101);
+        const uint64_t bytes = BROTLI_UNALIGNED_LOAD64LE(next);
+        const uint64_t not_ascii = bytes & (ones << 7);
+        uint64_t valid = ((bytes + ones * 0x7F) >> 7) & ones;
+        if (not_ascii == 0) {
+          size_utf8 += (size_t)((valid * ones) >> 56);
+          i += 8;
+          continue;
+        }
+        /* Bits below the first one that is set in |not_ascii|. */
+        valid &= not_ascii ^ (not_ascii - 1);
+        valid &= ~(not_ascii >> 7);
+        size_utf8 += (size_t)((valid * ones) >> 56);
+        bytes_read = (size_t)BROTLI_TZCNT64(not_ascii) >> 3;
+        i += bytes_read;
+        next += bytes_read;
+      }
+#endif
+      bytes_read = BrotliParseAsUTF8(&symbol, next, length - i);
+      i += bytes_read;
+      if (symbol < 0x110000) size_utf8 += bytes_read;
+    }
   }
-  return TO_BROTLI_BOOL((double)size_utf8 > min_fraction * (double)length);
+  return TO_BROTLI_BOOL((double)size_utf8 > threshold);
 }
 
 #if defined(__cplusplus) || defined(c_plusplus)

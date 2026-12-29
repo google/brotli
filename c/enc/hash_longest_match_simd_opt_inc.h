@@ -162,7 +162,7 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
       self->common_->dict_num_matches < (self->common_->dict_num_lookups >> 7)
           ? out->len
           : 0;
-  size_t i;
+  uint32_t distances;
   /* Precalculate the hash key and prefetch the bucket. */
   const uint32_t hash =
       FN(HashBytes)(&data[cur_ix_masked], self->hash_shift_);
@@ -179,8 +179,11 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
     best_len = 1;
   }
   /* Try last distance first. */
-  for (i = 0; i < (size_t)self->num_last_distances_to_check_; ++i) {
-    const size_t backward = (size_t)distance_cache[i];
+  distances = LastDistanceMask(data, ring_buffer_mask, distance_cache, cur_ix,
+      (size_t)self->num_last_distances_to_check_);
+  for (; distances != 0; distances &= distances - 1) {
+    const size_t distance_ix = LowestBit(distances);
+    const size_t backward = (size_t)distance_cache[distance_ix];
     size_t prev_ix = (size_t)(cur_ix - backward);
     if (prev_ix >= cur_ix) {
       continue;
@@ -198,13 +201,15 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
       const size_t len = FindMatchLengthWithLimit(&data[prev_ix],
                                                   &data[cur_ix_masked],
                                                   max_length);
-      if (len >= 3 || (len == 2 && i < 2)) {
+      if (len >= 3 || (len == 2 && distance_ix < 2)) {
         /* Comparing for >= 2 does not change the semantics, but just saves for
            a few unnecessary binary logarithms in backward reference score,
            since we are not interested in such short matches. */
         score_t score = BackwardReferenceScoreUsingLastDistance(len);
         if (best_score < score) {
-          if (i != 0) score -= BackwardReferencePenaltyUsingLastDistance(i);
+          if (distance_ix != 0) {
+            score -= BackwardReferencePenaltyUsingLastDistance(distance_ix);
+          }
           if (best_score < score) {
             best_score = score;
             best_len = len;

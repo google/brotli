@@ -79,8 +79,9 @@ static void BrotliEncodeMlen(size_t length, uint64_t* bits,
   *bits = length - 1;
 }
 
-static BROTLI_INLINE void StoreCommandExtra(
-    const Command* cmd, size_t* storage_ix, uint8_t* storage) {
+/* Up to 48 bits. */
+static BROTLI_INLINE void PutCommandExtra(
+    BrotliBitWriter* w, const Command* cmd) {
   uint32_t copylen_code = CommandCopyLenCode(cmd);
   uint16_t inscode = GetInsertLengthCode(cmd->insert_len_);
   uint16_t copycode = GetCopyLengthCode(copylen_code);
@@ -88,8 +89,7 @@ static BROTLI_INLINE void StoreCommandExtra(
   uint64_t insextraval = cmd->insert_len_ - GetInsertBase(inscode);
   uint64_t copyextraval = copylen_code - GetCopyBase(copycode);
   uint64_t bits = (copyextraval << insnumextra) | insextraval;
-  BrotliWriteBits(
-      insnumextra + GetCopyExtra(copycode), bits, storage_ix, storage);
+  BrotliBitWriterPut(w, insnumextra + GetCopyExtra(copycode), bits);
 }
 
 /* Data structure that stores almost everything that is needed to encode each
@@ -468,21 +468,19 @@ void BrotliBuildAndStoreHuffmanTreeFast(HuffmanTree* tree,
         *node++ = sentinel;
 
         for (k = n - 1; k > 0; --k) {
-          int left, right;
-          if (tree[i].total_count_ <= tree[j].total_count_) {
-            left = i;
-            ++i;
-          } else {
-            left = j;
-            ++j;
-          }
-          if (tree[i].total_count_ <= tree[j].total_count_) {
-            right = i;
-            ++i;
-          } else {
-            right = j;
-            ++j;
-          }
+          /* Which of the two is next is a coin flip, so select, do not
+             branch. */
+          const int left_is_leaf =
+              tree[i].total_count_ <= tree[j].total_count_ ? 1 : 0;
+          const int left = left_is_leaf ? i : j;
+          int right_is_leaf;
+          int right;
+          i += left_is_leaf;
+          j += 1 - left_is_leaf;
+          right_is_leaf = tree[i].total_count_ <= tree[j].total_count_ ? 1 : 0;
+          right = right_is_leaf ? i : j;
+          i += right_is_leaf;
+          j += 1 - right_is_leaf;
           /* The sentinel node becomes the parent node. */
           node[-1].total_count_ =
               tree[left].total_count_ + tree[right].total_count_;
@@ -491,7 +489,7 @@ void BrotliBuildAndStoreHuffmanTreeFast(HuffmanTree* tree,
           /* Add back the last sentinel node. */
           *node++ = sentinel;
         }
-        if (BrotliSetDepth(2 * n - 1, tree, depth, 14)) {
+        if (BrotliSetDepthOfSortedTree(tree, (size_t)n, depth, 14)) {
           /* We need to pack the Huffman tree in 14 bits. If this was not
              successful, add fake entities to the lowest values and retry. */
           break;
@@ -838,8 +836,6 @@ typedef struct BlockEncoder {
   size_t num_blocks_;
   BlockSplitCode block_split_code_;
   size_t block_ix_;
-  size_t block_len_;
-  size_t entropy_ix_;
   uint8_t* depths_;
   uint16_t* bits_;
 } BlockEncoder;
@@ -854,8 +850,6 @@ static void InitBlockEncoder(BlockEncoder* self, size_t histogram_length,
   self->num_blocks_ = num_blocks;
   InitBlockTypeCodeCalculator(&self->block_split_code_.type_code_calculator);
   self->block_ix_ = 0;
-  self->block_len_ = num_blocks == 0 ? 0 : block_lengths[0];
-  self->entropy_ix_ = 0;
   self->depths_ = 0;
   self->bits_ = 0;
 }
@@ -874,46 +868,35 @@ static void BuildAndStoreBlockSwitchEntropyCodes(BlockEncoder* self,
       storage_ix, storage);
 }
 
-/* Stores the next symbol with the entropy code of the current block type.
-   Updates the block type and block length at block boundaries. */
-static void StoreSymbol(BlockEncoder* self, size_t symbol, size_t* storage_ix,
-    uint8_t* storage) {
-  if (self->block_len_ == 0) {
-    size_t block_ix = ++self->block_ix_;
-    uint32_t block_len = self->block_lengths_[block_ix];
-    uint8_t block_type = self->block_types_[block_ix];
-    self->block_len_ = block_len;
-    self->entropy_ix_ = block_type * self->histogram_length_;
-    StoreBlockSwitch(&self->block_split_code_, block_len, block_type, 0,
-        storage_ix, storage);
-  }
-  --self->block_len_;
-  {
-    size_t ix = self->entropy_ix_ + symbol;
-    BrotliWriteBits(self->depths_[ix], self->bits_[ix], storage_ix, storage);
-  }
+/* Part of BlockEncoder that changes with every symbol, in registers. */
+typedef struct BlockCursor {
+  size_t block_len;   /* number of symbols till the next block switch */
+  size_t entropy_ix;  /* the first histogram, or context, of the block type */
+} BlockCursor;
+
+/* Starts the next block. |entropy_ix_unit| is the distance between block types
+   in BlockCursor.entropy_ix. */
+static BROTLI_NOINLINE BlockCursor StoreNextBlockSwitch(BlockEncoder* self,
+    size_t entropy_ix_unit, size_t* storage_ix, uint8_t* storage) {
+  const size_t block_ix = ++self->block_ix_;
+  const uint32_t block_len = self->block_lengths_[block_ix];
+  const uint8_t block_type = self->block_types_[block_ix];
+  BlockCursor result;
+  StoreBlockSwitch(&self->block_split_code_, block_len, block_type, 0,
+      storage_ix, storage);
+  result.block_len = block_len;
+  result.entropy_ix = block_type * entropy_ix_unit;
+  return result;
 }
 
-/* Stores the next symbol with the entropy code of the current block type and
-   context value.
-   Updates the block type and block length at block boundaries. */
-static void StoreSymbolWithContext(BlockEncoder* self, size_t symbol,
-    size_t context, const uint32_t* context_map, size_t* storage_ix,
-    uint8_t* storage, const size_t context_bits) {
-  if (self->block_len_ == 0) {
-    size_t block_ix = ++self->block_ix_;
-    uint32_t block_len = self->block_lengths_[block_ix];
-    uint8_t block_type = self->block_types_[block_ix];
-    self->block_len_ = block_len;
-    self->entropy_ix_ = (size_t)block_type << context_bits;
-    StoreBlockSwitch(&self->block_split_code_, block_len, block_type, 0,
-        storage_ix, storage);
-  }
-  --self->block_len_;
-  {
-    size_t histo_ix = context_map[self->entropy_ix_ + context];
-    size_t ix = histo_ix * self->histogram_length_ + symbol;
-    BrotliWriteBits(self->depths_[ix], self->bits_[ix], storage_ix, storage);
+/* Has to be called before each symbol. REQUIRES: |w| is flushed. */
+static BROTLI_INLINE void PutBlockSwitch(
+    BlockEncoder* self, BlockCursor* cursor,
+    size_t entropy_ix_unit, BrotliBitWriter* w, uint8_t* storage) {
+  if (BROTLI_PREDICT_FALSE(cursor->block_len == 0)) {
+    size_t storage_ix = BrotliBitWriterFinish(w, storage);
+    *cursor = StoreNextBlockSwitch(self, entropy_ix_unit, &storage_ix, storage);
+    *w = BrotliBitWriterInit(storage_ix, storage);
   }
 }
 
@@ -944,6 +927,154 @@ typedef struct StoreMetablockArena {
   EncodeContextMapArena context_map_arena;
 } StoreMetablockArena;
 
+static BROTLI_INLINE BlockCursor InitBlockCursor(const BlockEncoder* self) {
+  BlockCursor result;
+  result.block_len = self->num_blocks_ == 0 ? 0 : self->block_lengths_[0];
+  result.entropy_ix = 0;
+  return result;
+}
+
+/* Stores commands, literals and distances with the codes built before. */
+static BROTLI_INLINE void StoreCommandsInternal(
+    const uint8_t* BROTLI_RESTRICT input, size_t pos, size_t mask,
+    uint8_t prev_byte, uint8_t prev_byte2, ContextLut literal_context_lut,
+    const Command* commands, size_t n_commands, const MetaBlockSplit* mb,
+    BlockEncoder* literal_enc, BlockEncoder* command_enc,
+    BlockEncoder* distance_enc, size_t* storage_ix, uint8_t* storage) {
+  const uint8_t* const lit_depths = literal_enc->depths_;
+  const uint16_t* const lit_bits = literal_enc->bits_;
+  const uint8_t* const cmd_depths = command_enc->depths_;
+  const uint16_t* const cmd_bits = command_enc->bits_;
+  const uint8_t* const dist_depths = distance_enc->depths_;
+  const uint16_t* const dist_bits = distance_enc->bits_;
+  const size_t lit_length = literal_enc->histogram_length_;
+  const size_t cmd_length = command_enc->histogram_length_;
+  const size_t dist_length = distance_enc->histogram_length_;
+  const BROTLI_BOOL has_literal_contexts =
+      TO_BROTLI_BOOL(mb->literal_context_map_size != 0);
+  const BROTLI_BOOL has_distance_contexts =
+      TO_BROTLI_BOOL(mb->distance_context_map_size != 0);
+  const size_t lit_unit = has_literal_contexts ?
+      ((size_t)1 << BROTLI_LITERAL_CONTEXT_BITS) : lit_length;
+  const size_t dist_unit = has_distance_contexts ?
+      ((size_t)1 << BROTLI_DISTANCE_CONTEXT_BITS) : dist_length;
+  BlockCursor lit = InitBlockCursor(literal_enc);
+  BlockCursor cmd_cursor = InitBlockCursor(command_enc);
+  BlockCursor dist = InitBlockCursor(distance_enc);
+  BrotliBitWriter w = BrotliBitWriterInit(*storage_ix, storage);
+  size_t i;
+
+  for (i = 0; i < n_commands; ++i) {
+    const Command cmd = commands[i];
+    size_t todo = cmd.insert_len_;
+    PutBlockSwitch(command_enc, &cmd_cursor, cmd_length, &w, storage);
+    --cmd_cursor.block_len;
+    {
+      const size_t ix = cmd_cursor.entropy_ix + cmd.cmd_prefix_;
+      BrotliBitWriterPut(&w, cmd_depths[ix], cmd_bits[ix]);
+      BrotliBitWriterFlush(&w);
+    }
+    PutCommandExtra(&w, &cmd);
+    BrotliBitWriterFlush(&w);
+    while (todo != 0) {
+      size_t len;
+      PutBlockSwitch(literal_enc, &lit, lit_unit, &w, storage);
+      len = BROTLI_MIN(size_t, todo, lit.block_len);
+      if (!has_literal_contexts) {
+        const size_t from = pos & mask;
+        len = BROTLI_MIN(size_t, len, mask + 1 - from);
+        BrotliBitWriterPutSymbols(&w, &input[from], len,
+            &lit_depths[lit.entropy_ix], &lit_bits[lit.entropy_ix]);
+      } else {
+        const uint32_t* BROTLI_RESTRICT context_map =
+            &mb->literal_context_map[lit.entropy_ix];
+        size_t j;
+        for (j = 0; j < len; ++j) {
+          const size_t context =
+              BROTLI_CONTEXT(prev_byte, prev_byte2, literal_context_lut);
+          const uint8_t literal = input[(pos + j) & mask];
+          const size_t ix = context_map[context] * lit_length + literal;
+          BrotliBitWriterPut(&w, lit_depths[ix], lit_bits[ix]);
+          BrotliBitWriterFlush(&w);
+          prev_byte2 = prev_byte;
+          prev_byte = literal;
+        }
+      }
+      lit.block_len -= len;
+      pos += len;
+      todo -= len;
+    }
+    pos += CommandCopyLen(&cmd);
+    if (CommandCopyLen(&cmd)) {
+      prev_byte2 = input[(pos - 2) & mask];
+      prev_byte = input[(pos - 1) & mask];
+      if (cmd.cmd_prefix_ >= 128) {
+        size_t ix = cmd.dist_prefix_ & 0x3FF;
+        PutBlockSwitch(distance_enc, &dist, dist_unit, &w, storage);
+        --dist.block_len;
+        if (has_distance_contexts) {
+          ix += mb->distance_context_map[
+              dist.entropy_ix + CommandDistanceContext(&cmd)] * dist_length;
+        } else {
+          ix += dist.entropy_ix;
+        }
+        /* At most 15 + 32 bits. */
+        BrotliBitWriterPut(&w, dist_depths[ix], dist_bits[ix]);
+        BrotliBitWriterPut(&w, cmd.dist_prefix_ >> 10, cmd.dist_extra_);
+        BrotliBitWriterFlush(&w);
+      }
+    }
+  }
+  *storage_ix = BrotliBitWriterFinish(&w, storage);
+}
+
+static BROTLI_NOINLINE void StoreCommandsDefault(
+    const uint8_t* BROTLI_RESTRICT input, size_t pos, size_t mask,
+    uint8_t prev_byte, uint8_t prev_byte2, ContextLut literal_context_lut,
+    const Command* commands, size_t n_commands, const MetaBlockSplit* mb,
+    BlockEncoder* literal_enc, BlockEncoder* command_enc,
+    BlockEncoder* distance_enc, size_t* storage_ix, uint8_t* storage) {
+  StoreCommandsInternal(
+      input, pos, mask, prev_byte, prev_byte2, literal_context_lut,
+      commands, n_commands, mb, literal_enc, command_enc,
+      distance_enc, storage_ix, storage);
+}
+
+#if BROTLI_BMI2_DISPATCH
+static BROTLI_NOINLINE BROTLI_TARGET_BMI2 void StoreCommandsBmi2(
+    const uint8_t* BROTLI_RESTRICT input, size_t pos, size_t mask,
+    uint8_t prev_byte, uint8_t prev_byte2, ContextLut literal_context_lut,
+    const Command* commands, size_t n_commands, const MetaBlockSplit* mb,
+    BlockEncoder* literal_enc, BlockEncoder* command_enc,
+    BlockEncoder* distance_enc, size_t* storage_ix, uint8_t* storage) {
+  StoreCommandsInternal(
+      input, pos, mask, prev_byte, prev_byte2, literal_context_lut,
+      commands, n_commands, mb, literal_enc, command_enc,
+      distance_enc, storage_ix, storage);
+}
+#endif
+
+static void StoreCommands(
+    const uint8_t* BROTLI_RESTRICT input, size_t pos, size_t mask,
+    uint8_t prev_byte, uint8_t prev_byte2, ContextLut literal_context_lut,
+    const Command* commands, size_t n_commands, const MetaBlockSplit* mb,
+    BlockEncoder* literal_enc, BlockEncoder* command_enc,
+    BlockEncoder* distance_enc, size_t* storage_ix, uint8_t* storage) {
+#if BROTLI_BMI2_DISPATCH
+  if (BROTLI_HAS_BMI2()) {
+    StoreCommandsBmi2(
+        input, pos, mask, prev_byte, prev_byte2, literal_context_lut,
+        commands, n_commands, mb, literal_enc, command_enc,
+        distance_enc, storage_ix, storage);
+    return;
+  }
+#endif
+  StoreCommandsDefault(
+      input, pos, mask, prev_byte, prev_byte2, literal_context_lut,
+      commands, n_commands, mb, literal_enc, command_enc,
+      distance_enc, storage_ix, storage);
+}
+
 void BrotliStoreMetaBlock(MemoryManager* m,
     const uint8_t* input, size_t start_pos, size_t length, size_t mask,
     uint8_t prev_byte, uint8_t prev_byte2, BROTLI_BOOL is_last,
@@ -951,7 +1082,6 @@ void BrotliStoreMetaBlock(MemoryManager* m,
     const Command* commands, size_t n_commands, const MetaBlockSplit* mb,
     size_t* storage_ix, uint8_t* storage) {
 
-  size_t pos = start_pos;
   size_t i;
   uint32_t num_distance_symbols = params->dist.alphabet_size_max;
   uint32_t num_effective_distance_symbols = params->dist.alphabet_size_limit;
@@ -1059,51 +1189,9 @@ void BrotliStoreMetaBlock(MemoryManager* m,
   if (BROTLI_IS_OOM(m)) return;
   BROTLI_FREE(m, tree);
 
-  for (i = 0; i < n_commands; ++i) {
-    const Command cmd = commands[i];
-    size_t cmd_code = cmd.cmd_prefix_;
-    StoreSymbol(command_enc, cmd_code, storage_ix, storage);
-    StoreCommandExtra(&cmd, storage_ix, storage);
-    if (mb->literal_context_map_size == 0) {
-      size_t j;
-      for (j = cmd.insert_len_; j != 0; --j) {
-        StoreSymbol(literal_enc, input[pos & mask], storage_ix, storage);
-        ++pos;
-      }
-    } else {
-      size_t j;
-      for (j = cmd.insert_len_; j != 0; --j) {
-        size_t context =
-            BROTLI_CONTEXT(prev_byte, prev_byte2, literal_context_lut);
-        uint8_t literal = input[pos & mask];
-        StoreSymbolWithContext(literal_enc, literal, context,
-            mb->literal_context_map, storage_ix, storage,
-            BROTLI_LITERAL_CONTEXT_BITS);
-        prev_byte2 = prev_byte;
-        prev_byte = literal;
-        ++pos;
-      }
-    }
-    pos += CommandCopyLen(&cmd);
-    if (CommandCopyLen(&cmd)) {
-      prev_byte2 = input[(pos - 2) & mask];
-      prev_byte = input[(pos - 1) & mask];
-      if (cmd.cmd_prefix_ >= 128) {
-        size_t dist_code = cmd.dist_prefix_ & 0x3FF;
-        uint32_t distnumextra = cmd.dist_prefix_ >> 10;
-        uint64_t distextra = cmd.dist_extra_;
-        if (mb->distance_context_map_size == 0) {
-          StoreSymbol(distance_enc, dist_code, storage_ix, storage);
-        } else {
-          size_t context = CommandDistanceContext(&cmd);
-          StoreSymbolWithContext(distance_enc, dist_code, context,
-              mb->distance_context_map, storage_ix, storage,
-              BROTLI_DISTANCE_CONTEXT_BITS);
-        }
-        BrotliWriteBits(distnumextra, distextra, storage_ix, storage);
-      }
-    }
-  }
+  StoreCommands(input, start_pos, mask, prev_byte, prev_byte2,
+      literal_context_lut, commands, n_commands, mb, literal_enc, command_enc,
+      distance_enc, storage_ix, storage);
   CleanupBlockEncoder(m, distance_enc);
   CleanupBlockEncoder(m, command_enc);
   CleanupBlockEncoder(m, literal_enc);
@@ -1127,16 +1215,118 @@ static void BuildHistograms(const uint8_t* input,
     const Command cmd = commands[i];
     size_t j;
     HistogramAddCommand(cmd_histo, cmd.cmd_prefix_);
-    for (j = cmd.insert_len_; j != 0; --j) {
-      HistogramAddLiteral(lit_histo, input[pos & mask]);
-      ++pos;
+    for (j = 0; j < cmd.insert_len_; ++j) {
+      ++lit_histo->data_[input[(pos + j) & mask]];
     }
-    pos += CommandCopyLen(&cmd);
+    lit_histo->total_count_ += cmd.insert_len_;
+    pos += cmd.insert_len_ + CommandCopyLen(&cmd);
     if (CommandCopyLen(&cmd) && cmd.cmd_prefix_ >= 128) {
       HistogramAddDistance(dist_histo, cmd.dist_prefix_ & 0x3FF);
     }
   }
 }
+
+static BROTLI_INLINE void StoreDataWithHuffmanCodesInternal(
+    const uint8_t* input,
+    size_t start_pos,
+    size_t mask,
+    const Command* commands,
+    size_t n_commands,
+    const uint8_t* lit_depth,
+    const uint16_t* lit_bits,
+    const uint8_t* cmd_depth,
+    const uint16_t* cmd_bits,
+    const uint8_t* dist_depth,
+    const uint16_t* dist_bits,
+    size_t* storage_ix,
+    uint8_t* storage) {
+  size_t pos = start_pos;
+  size_t i;
+  BrotliBitWriter w = BrotliBitWriterInit(*storage_ix, storage);
+  uint8_t max_lit_depth = 0;
+  for (i = 0; i < BROTLI_NUM_LITERAL_SYMBOLS; ++i) {
+    max_lit_depth = BROTLI_MAX(uint8_t, max_lit_depth, lit_depth[i]);
+  }
+  for (i = 0; i < n_commands; ++i) {
+    const Command cmd = commands[i];
+    const size_t cmd_code = cmd.cmd_prefix_;
+    size_t todo = cmd.insert_len_;
+    BrotliBitWriterPut(&w, cmd_depth[cmd_code], cmd_bits[cmd_code]);
+    /* Shorter lengths have at most 10 + 10 extra bits. */
+    if (BROTLI_PREDICT_FALSE(
+        todo >= 2114 || CommandCopyLenCode(&cmd) >= 2118)) {
+      BrotliBitWriterFlush(&w);
+    }
+    PutCommandExtra(&w, &cmd);
+    BrotliBitWriterFlush(&w);
+    while (todo != 0) {
+      const size_t from = pos & mask;
+      const size_t len = BROTLI_MIN(size_t, todo, mask + 1 - from);
+      if (BROTLI_PREDICT_TRUE(max_lit_depth <= 14)) {
+        BrotliBitWriterPutShortSymbols(
+            &w, &input[from], len, lit_depth, lit_bits);
+      } else {
+        BrotliBitWriterPutSymbols(&w, &input[from], len, lit_depth, lit_bits);
+      }
+      pos += len;
+      todo -= len;
+    }
+    pos += CommandCopyLen(&cmd);
+    if (CommandCopyLen(&cmd) && cmd.cmd_prefix_ >= 128) {
+      const size_t dist_code = cmd.dist_prefix_ & 0x3FF;
+      const uint32_t distnumextra = cmd.dist_prefix_ >> 10;
+      const uint64_t distextra = cmd.dist_extra_;
+      /* At most 15 + 32 bits. */
+      BrotliBitWriterPut(&w, dist_depth[dist_code], dist_bits[dist_code]);
+      BrotliBitWriterPut(&w, distnumextra, distextra);
+      BrotliBitWriterFlush(&w);
+    }
+  }
+  *storage_ix = BrotliBitWriterFinish(&w, storage);
+}
+
+static BROTLI_NOINLINE void StoreDataWithHuffmanCodesDefault(
+    const uint8_t* input,
+    size_t start_pos,
+    size_t mask,
+    const Command* commands,
+    size_t n_commands,
+    const uint8_t* lit_depth,
+    const uint16_t* lit_bits,
+    const uint8_t* cmd_depth,
+    const uint16_t* cmd_bits,
+    const uint8_t* dist_depth,
+    const uint16_t* dist_bits,
+    size_t* storage_ix,
+    uint8_t* storage) {
+  StoreDataWithHuffmanCodesInternal(
+      input, start_pos, mask, commands, n_commands, lit_depth,
+      lit_bits, cmd_depth, cmd_bits, dist_depth, dist_bits,
+      storage_ix, storage);
+}
+
+#if BROTLI_BMI2_DISPATCH
+static BROTLI_NOINLINE BROTLI_TARGET_BMI2
+void StoreDataWithHuffmanCodesBmi2(
+    const uint8_t* input,
+    size_t start_pos,
+    size_t mask,
+    const Command* commands,
+    size_t n_commands,
+    const uint8_t* lit_depth,
+    const uint16_t* lit_bits,
+    const uint8_t* cmd_depth,
+    const uint16_t* cmd_bits,
+    const uint8_t* dist_depth,
+    const uint16_t* dist_bits,
+    size_t* storage_ix,
+    uint8_t* storage) {
+  StoreDataWithHuffmanCodesInternal(
+      input, start_pos, mask, commands, n_commands, lit_depth,
+      lit_bits, cmd_depth, cmd_bits, dist_depth, dist_bits,
+      storage_ix, storage);
+}
+#endif
 
 static void StoreDataWithHuffmanCodes(const uint8_t* input,
                                       size_t start_pos,
@@ -1151,31 +1341,19 @@ static void StoreDataWithHuffmanCodes(const uint8_t* input,
                                       const uint16_t* dist_bits,
                                       size_t* storage_ix,
                                       uint8_t* storage) {
-  size_t pos = start_pos;
-  size_t i;
-  for (i = 0; i < n_commands; ++i) {
-    const Command cmd = commands[i];
-    const size_t cmd_code = cmd.cmd_prefix_;
-    size_t j;
-    BrotliWriteBits(
-        cmd_depth[cmd_code], cmd_bits[cmd_code], storage_ix, storage);
-    StoreCommandExtra(&cmd, storage_ix, storage);
-    for (j = cmd.insert_len_; j != 0; --j) {
-      const uint8_t literal = input[pos & mask];
-      BrotliWriteBits(
-          lit_depth[literal], lit_bits[literal], storage_ix, storage);
-      ++pos;
-    }
-    pos += CommandCopyLen(&cmd);
-    if (CommandCopyLen(&cmd) && cmd.cmd_prefix_ >= 128) {
-      const size_t dist_code = cmd.dist_prefix_ & 0x3FF;
-      const uint32_t distnumextra = cmd.dist_prefix_ >> 10;
-      const uint32_t distextra = cmd.dist_extra_;
-      BrotliWriteBits(dist_depth[dist_code], dist_bits[dist_code],
-                      storage_ix, storage);
-      BrotliWriteBits(distnumextra, distextra, storage_ix, storage);
-    }
+#if BROTLI_BMI2_DISPATCH
+  if (BROTLI_HAS_BMI2()) {
+    StoreDataWithHuffmanCodesBmi2(
+        input, start_pos, mask, commands, n_commands, lit_depth,
+        lit_bits, cmd_depth, cmd_bits, dist_depth, dist_bits,
+        storage_ix, storage);
+    return;
   }
+#endif
+  StoreDataWithHuffmanCodesDefault(
+      input, start_pos, mask, commands, n_commands, lit_depth,
+      lit_bits, cmd_depth, cmd_bits, dist_depth, dist_bits,
+      storage_ix, storage);
 }
 
 /* TODO(eustas): pull alloc/dealloc to caller? */
@@ -1201,6 +1379,8 @@ void BrotliStoreMetaBlockTrivial(MemoryManager* m,
   MetablockArena* arena = BROTLI_ALLOC(m, MetablockArena, 1);
   uint32_t num_distance_symbols = params->dist.alphabet_size_max;
   if (BROTLI_IS_OOM(m) || BROTLI_IS_NULL(arena)) return;
+  /* Not all the depths are set below, but all of them are looked at. */
+  memset(arena->lit_depth, 0, sizeof(arena->lit_depth));
 
   StoreCompressedMetaBlockHeader(is_last, length, storage_ix, storage);
 
@@ -1247,6 +1427,8 @@ void BrotliStoreMetaBlockFast(MemoryManager* m,
   uint32_t distance_alphabet_bits =
       Log2FloorNonZero(num_distance_symbols - 1) + 1;
   if (BROTLI_IS_OOM(m) || BROTLI_IS_NULL(arena)) return;
+  /* Not all the depths are set below, but all of them are looked at. */
+  memset(arena->lit_depth, 0, sizeof(arena->lit_depth));
 
   StoreCompressedMetaBlockHeader(is_last, length, storage_ix, storage);
 

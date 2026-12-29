@@ -45,7 +45,8 @@ enum BrotliWordTransformType {
 
 typedef struct BrotliTransforms {
   uint16_t prefix_suffix_size;
-  /* Last character must be null, so prefix_suffix_size must be at least 1. */
+  /* Last character must be null, so prefix_suffix_size must be at least 1.
+     Built-in transforms have 8 more readable bytes past the end. */
   const uint8_t* prefix_suffix;
   const uint16_t* prefix_suffix_map;
   uint32_t num_transforms;

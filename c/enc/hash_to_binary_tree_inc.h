@@ -101,6 +101,40 @@ static BROTLI_INLINE size_t FN(RightChildIndex)(
   return 2 * (pos & self->window_mask_) + 1;
 }
 
+/* Same as FindMatchLengthWithLimit. Also tells if s1[result] > s2[result];
+   that is meaningful only if result < limit.
+   The first difference decides the order of two words, read as big-endian. This
+   way the order is known earlier than the length, and without two more loads
+   that depend on it. The tree search branches on the order, unpredictably. */
+static BROTLI_INLINE size_t FN(FindMatchLengthAndOrder)(
+    const uint8_t* s1, const uint8_t* s2, size_t limit,
+    BROTLI_BOOL* s1_is_greater) {
+#if defined(BROTLI_TZCNT64) && BROTLI_64_BITS && BROTLI_LITTLE_ENDIAN
+  const uint8_t* s1_orig = s1;
+  for (; limit >= 8; limit -= 8) {
+    const uint64_t a = BROTLI_UNALIGNED_LOAD64LE(s1);
+    const uint64_t b = BROTLI_UNALIGNED_LOAD64LE(s2);
+    if (a != b) {
+      *s1_is_greater = TO_BROTLI_BOOL(BROTLI_BSWAP64(a) > BROTLI_BSWAP64(b));
+      return (size_t)(s1 - s1_orig) + ((size_t)BROTLI_TZCNT64(a ^ b) >> 3);
+    }
+    s1 += 8;
+    s2 += 8;
+  }
+  while (limit && *s1 == *s2) {
+    limit--;
+    ++s2;
+    ++s1;
+  }
+  *s1_is_greater = TO_BROTLI_BOOL(limit && *s1 > *s2);
+  return (size_t)(s1 - s1_orig);
+#else
+  const size_t len = FindMatchLengthWithLimit(s1, s2, limit);
+  *s1_is_greater = TO_BROTLI_BOOL(len < limit && s1[len] > s2[len]);
+  return len;
+#endif
+}
+
 /* Stores the hash of the next 4 bytes and in a single tree-traversal, the
    hash bucket's binary tree is searched for matches and is re-rooted at the
    current position.
@@ -154,11 +188,13 @@ static BROTLI_INLINE BackwardMatch* FN(StoreAndFindMatches)(
     {
       const size_t cur_len = BROTLI_MIN(size_t, best_len_left, best_len_right);
       size_t len;
+      BROTLI_BOOL cur_is_greater;
+      PREFETCH_L1(&forest[FN(LeftChildIndex)(self, prev_ix)]);
       BROTLI_DCHECK(cur_len <= MAX_TREE_COMP_LENGTH);
       len = cur_len +
-          FindMatchLengthWithLimit(&data[cur_ix_masked + cur_len],
-                                   &data[prev_ix_masked + cur_len],
-                                   max_length - cur_len);
+          FN(FindMatchLengthAndOrder)(&data[cur_ix_masked + cur_len],
+                                      &data[prev_ix_masked + cur_len],
+                                      max_length - cur_len, &cur_is_greater);
       BROTLI_DCHECK(
           0 == memcmp(&data[cur_ix_masked], &data[prev_ix_masked], len));
       if (matches && len > *best_len) {
@@ -172,7 +208,8 @@ static BROTLI_INLINE BackwardMatch* FN(StoreAndFindMatches)(
         }
         break;
       }
-      if (data[cur_ix_masked + len] > data[prev_ix_masked + len]) {
+      /* len < max_length here, so the order is known. */
+      if (cur_is_greater) {
         best_len_left = len;
         if (should_reroot_tree) {
           forest[node_left] = (uint32_t)prev_ix;
@@ -216,6 +253,23 @@ static BROTLI_INLINE size_t FN(FindAllMatches)(
   uint32_t dict_matches[BROTLI_MAX_STATIC_DICTIONARY_MATCH_LEN + 1];
   size_t i;
   if (cur_ix < short_match_max_backward) { stop = 0; }
+#if BROTLI_SHORT_MATCH_MASK
+  if (BROTLI_PREDICT_TRUE(cur_ix_masked >= 64 && max_backward >= 64)) {
+    uint64_t candidates =
+        ShortMatchMask(&data[cur_ix_masked], short_match_max_backward);
+    stop = cur_ix;  /* Skip the reference loop. */
+    while (candidates != 0 && best_len <= 2) {
+      const size_t backward = 1 + (size_t)__builtin_clzll(candidates);
+      const size_t len = FindMatchLengthWithLimit(
+          &data[cur_ix_masked - backward], &data[cur_ix_masked], max_length);
+      candidates &= ~((uint64_t)1 << (64 - backward));
+      if (len > best_len) {
+        best_len = len;
+        InitBackwardMatch(matches++, backward, len);
+      }
+    }
+  }
+#endif
   for (i = cur_ix - 1; i > stop && best_len <= 2; --i) {
     size_t prev_ix = i;
     const size_t backward = cur_ix - prev_ix;

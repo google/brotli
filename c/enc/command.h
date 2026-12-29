@@ -108,9 +108,15 @@ static BROTLI_INLINE void PrefixEncodeCopyDistance(size_t distance_code,
 static BROTLI_INLINE void GetLengthCode(size_t insertlen, size_t copylen,
                                         BROTLI_BOOL use_last_distance,
                                         uint16_t* code) {
-  uint16_t inscode = GetInsertLengthCode(insertlen);
-  uint16_t copycode = GetCopyLengthCode(copylen);
-  *code = CombineLengthCodes(inscode, copycode, use_last_distance);
+  /* Shortcut for the most common lengths: google/brotli pull request #1639. */
+  if (BROTLI_PREDICT_TRUE(insertlen < 6 && copylen - 2 < 8)) {
+    *code = (uint16_t)((copylen - 2) | (insertlen << 3) |
+                       (use_last_distance ? 0u : 128u));
+  } else {
+    uint16_t inscode = GetInsertLengthCode(insertlen);
+    uint16_t copycode = GetCopyLengthCode(copylen);
+    *code = CombineLengthCodes(inscode, copycode, use_last_distance);
+  }
 }
 
 static BROTLI_INLINE uint32_t GetInsertBase(uint16_t inscode) {
@@ -142,8 +148,8 @@ typedef struct Command {
 } Command;
 
 /* distance_code is e.g. 0 for same-as-last short code, or 16 for offset 1. */
-static BROTLI_INLINE void InitCommand(Command* self,
-    const BrotliDistanceParams* dist, size_t insertlen,
+static BROTLI_INLINE void InitCommandWithDistanceParams(Command* self,
+    size_t num_direct_codes, size_t postfix_bits, size_t insertlen,
     size_t copylen, int copylen_code_delta, size_t distance_code) {
   /* Don't rely on signed int representation, use honest casts. */
   uint32_t delta = (uint8_t)((int8_t)copylen_code_delta);
@@ -153,11 +159,19 @@ static BROTLI_INLINE void InitCommand(Command* self,
      npostfix and ndirect were 0, they are only recomputed later after the
      clustering if needed. */
   PrefixEncodeCopyDistance(
-      distance_code, dist->num_direct_distance_codes,
-      dist->distance_postfix_bits, &self->dist_prefix_, &self->dist_extra_);
+      distance_code, num_direct_codes, postfix_bits,
+      &self->dist_prefix_, &self->dist_extra_);
   GetLengthCode(
       insertlen, (size_t)((int)copylen + copylen_code_delta),
       TO_BROTLI_BOOL((self->dist_prefix_ & 0x3FF) == 0), &self->cmd_prefix_);
+}
+
+static BROTLI_INLINE void InitCommand(Command* self,
+    const BrotliDistanceParams* dist, size_t insertlen,
+    size_t copylen, int copylen_code_delta, size_t distance_code) {
+  InitCommandWithDistanceParams(self, dist->num_direct_distance_codes,
+      dist->distance_postfix_bits, insertlen, copylen, copylen_code_delta,
+      distance_code);
 }
 
 static BROTLI_INLINE void InitInsertCommand(Command* self, size_t insertlen) {

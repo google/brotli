@@ -10,6 +10,7 @@
 
 #include "common/platform.h"
 #include "fast_log.h"
+#include "nonzero_mask.h"
 
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
@@ -20,6 +21,18 @@ double BrotliBitsEntropy(const uint32_t* population, size_t size) {
   double retval = 0;
   const uint32_t* population_end = population + size;
   size_t p;
+#if defined(BROTLI_TZCNT64)
+  /* Zero items do not affect the result. */
+  for (; size >= 64; size -= 64) {
+    uint64_t mask = NonZeroMask(population, 64);
+    for (; mask != 0; mask &= mask - 1) {
+      p = population[BROTLI_TZCNT64(mask)];
+      sum += p;
+      retval -= (double)p * FastLog2(p);
+    }
+    population += 64;
+  }
+#endif
   if (size & 1) {
     goto odd_number_of_elements_left;
   }

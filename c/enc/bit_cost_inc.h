@@ -9,7 +9,10 @@
 
 #define HistogramType FN(Histogram)
 
-double FN(BrotliPopulationCost)(const HistogramType* histogram) {
+/* If the cost is not less than |limit|, then any value that is not less than
+   |limit|, but not greater than the cost might be returned. */
+double FN(BrotliPopulationCostLimited)(
+    const HistogramType* histogram, double limit) {
   static const double kOneSymbolHistogramCost = 12;
   static const double kTwoSymbolHistogramCost = 20;
   static const double kThreeSymbolHistogramCost = 28;
@@ -22,6 +25,15 @@ double FN(BrotliPopulationCost)(const HistogramType* histogram) {
   if (histogram->total_count_ == 0) {
     return kOneSymbolHistogramCost;
   }
+#if defined(BROTLI_TZCNT64) && BROTLI_NONZERO_MASK_FAST
+  for (i = 0; i < data_size && count <= 4; i += 64) {
+    uint64_t mask = NonZeroMask(
+        &histogram->data_[i], BROTLI_MIN(size_t, data_size - i, 64));
+    for (; mask != 0 && count <= 4; mask &= mask - 1) {
+      s[count++] = i + (size_t)BROTLI_TZCNT64(mask);
+    }
+  }
+#else
   for (i = 0; i < data_size; ++i) {
     if (histogram->data_[i] > 0) {
       s[count] = i;
@@ -29,6 +41,7 @@ double FN(BrotliPopulationCost)(const HistogramType* histogram) {
       if (count > 4) break;
     }
   }
+#endif
   if (count == 1) {
     return kOneSymbolHistogramCost;
   }
@@ -73,7 +86,50 @@ double FN(BrotliPopulationCost)(const HistogramType* histogram) {
     size_t max_depth = 1;
     uint32_t depth_histo[BROTLI_CODE_LENGTH_CODES] = { 0 };
     const double log2total = FastLog2(histogram->total_count_);
+#if defined(BROTLI_TZCNT64) && BROTLI_NONZERO_MASK_FAST
+    /* The same as the other branch, but walks through non-zero items only. */
+    size_t next = 0;
+    size_t base;
+    for (base = 0; base < data_size; base += 64) {
+      uint64_t mask = NonZeroMask(
+          &histogram->data_[base], BROTLI_MIN(size_t, data_size - base, 64));
+      /* |bits| never decreases; the final value has at least 18 + 2 more. */
+      if (bits + 20.0 >= limit) return bits + 20.0;
+      for (; mask != 0; mask &= mask - 1) {
+        size_t reps;
+        i = base + (size_t)BROTLI_TZCNT64(mask);
+        reps = i - next;
+        next = i + 1;
+        if (reps != 0) {
+          if (reps < 3) {
+            depth_histo[0] += (uint32_t)reps;
+          } else {
+            reps -= 2;
+            while (reps > 0) {
+              ++depth_histo[BROTLI_REPEAT_ZERO_CODE_LENGTH];
+              bits += 3;
+              reps >>= 3;
+            }
+          }
+        }
+        {
+          double log2p = log2total - FastLog2(histogram->data_[i]);
+          size_t depth = (size_t)(log2p + 0.5);
+          bits += histogram->data_[i] * log2p;
+          depth = BROTLI_MIN(size_t, depth, 15);
+          max_depth = BROTLI_MAX(size_t, max_depth, depth);
+          ++depth_histo[depth];
+        }
+      }
+    }
+#else
+    size_t next_check = 64;
     for (i = 0; i < data_size;) {
+      if (i >= next_check) {
+        /* |bits| never decreases; the final value has at least 18 + 2 more. */
+        if (bits + 20.0 >= limit) return bits + 20.0;
+        next_check = i + 64;
+      }
       if (histogram->data_[i] > 0) {
         /* Compute -log2(P(symbol)) = -log2(count(symbol)/total_count) =
                                     = log2(total_count) - log2(count(symbol)) */
@@ -116,12 +172,17 @@ double FN(BrotliPopulationCost)(const HistogramType* histogram) {
         }
       }
     }
+#endif
     /* Add the estimated encoding cost of the code length code histogram. */
     bits += (double)(18 + 2 * max_depth);
     /* Add the entropy of the code length code histogram. */
     bits += BrotliBitsEntropy(depth_histo, BROTLI_CODE_LENGTH_CODES);
   }
   return bits;
+}
+
+double FN(BrotliPopulationCost)(const HistogramType* histogram) {
+  return FN(BrotliPopulationCostLimited)(histogram, 1e99);
 }
 
 #undef HistogramType

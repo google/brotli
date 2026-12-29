@@ -48,4 +48,16 @@ static BROTLI_INLINE void FN(HistogramAddHistogram)(FN(Histogram)* self,
   }
 }
 
+/* Sets |self| to the sum of |a| and |b|. */
+static BROTLI_INLINE void FN(HistogramSetSum)(
+    FN(Histogram)* BROTLI_RESTRICT self,
+    const FN(Histogram)* a, const FN(Histogram)* b) {
+  size_t i;
+  self->total_count_ = a->total_count_ + b->total_count_;
+  self->bit_cost_ = a->bit_cost_;
+  for (i = 0; i < DATA_SIZE; ++i) {
+    self->data_[i] = a->data_[i] + b->data_[i];
+  }
+}
+
 static BROTLI_INLINE size_t FN(HistogramDataSize)(void) { return DATA_SIZE; }
