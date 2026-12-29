@@ -288,6 +288,44 @@ func TestReader(t *testing.T) {
 	}
 }
 
+// finalErrorReader reports an error with its last bytes, then EOF.
+type finalErrorReader struct {
+	*bytes.Reader
+	err error
+}
+
+func (r finalErrorReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 && r.Len() == 0 {
+		return n, r.err
+	}
+	return n, err
+}
+
+func TestReaderErrorWithData(t *testing.T) {
+	content := bytes.Repeat([]byte("hello world!"), 10000)
+	encoded, err := cbrotli.Encode(content, cbrotli.WriterOptions{Quality: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise both the initial read and the refill after a partial header.
+	for _, split := range []int{0, 1} {
+		wantErr := fmt.Errorf("source checksum mismatch")
+		src := io.MultiReader(bytes.NewReader(encoded[:split]),
+			finalErrorReader{bytes.NewReader(encoded[split:]), wantErr})
+		r := cbrotli.NewReader(src)
+		got, err := io.ReadAll(r)
+		r.Close()
+		if !bytes.Equal(got, content) {
+			t.Errorf("split %d: got %d decoded bytes, want %d", split, len(got), len(content))
+		}
+		if err != wantErr {
+			t.Errorf("split %d: got error %v, want %v", split, err, wantErr)
+		}
+	}
+}
+
 func TestDecode(t *testing.T) {
 	content := bytes.Repeat([]byte("hello world!"), 10000)
 	encoded, _ := cbrotli.Encode(content, cbrotli.WriterOptions{Quality: 5})
