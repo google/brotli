@@ -50,11 +50,12 @@ var errReaderClosed = errors.New("cbrotli: Reader is closed")
 // Reader implements io.ReadCloser by reading Brotli-encoded data from an
 // underlying Reader.
 type Reader struct {
-	src    io.Reader
-	state  *C.BrotliDecoderState
-	buf    []byte          // scratch space for reading from src
-	in     []byte          // current chunk to decode; usually aliases buf
-	pinner *runtime.Pinner // raw dictionary pinner
+	src     io.Reader
+	state   *C.BrotliDecoderState
+	buf     []byte          // scratch space for reading from src
+	in      []byte          // current chunk to decode; usually aliases buf
+	pinner  *runtime.Pinner // raw dictionary pinner
+	readErr error           // source error deferred until buffered data has been decoded
 }
 
 // readBufSize is a "good" buffer size that avoids excessive round-trips
@@ -103,12 +104,28 @@ func (r *Reader) Close() error {
 	return nil
 }
 
+// readInput returns an error accompanying data on the next refill, so the
+// decoder can consume all of that data before the error reaches the caller.
+func (r *Reader) readInput() (int, error) {
+	if r.readErr != nil {
+		err := r.readErr
+		r.readErr = nil
+		return 0, err
+	}
+	n, err := r.src.Read(r.buf)
+	if n > 0 {
+		r.readErr = err
+		return n, nil
+	}
+	return n, err
+}
+
 func (r *Reader) Read(p []byte) (n int, err error) {
 	if r.state == nil {
 		return 0, errReaderClosed
 	}
 	if int(C.BrotliDecoderHasMoreOutput(r.state)) == 0 && len(r.in) == 0 {
-		m, readErr := r.src.Read(r.buf)
+		m, readErr := r.readInput()
 		if m == 0 {
 			if readErr != io.EOF {
 				return 0, readErr
@@ -164,7 +181,7 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 		}
 
 		// Top off the buffer.
-		encN, err := r.src.Read(r.buf)
+		encN, err := r.readInput()
 		if encN == 0 {
 			// Not enough data to complete decoding.
 			if err == io.EOF {
