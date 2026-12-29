@@ -26,6 +26,7 @@ static const size_t kCompressFragmentTwoPassBlockSize = 1 << 17;
 
 typedef struct BrotliTwoPassArena {
   uint32_t lit_histo[256];
+  uint32_t histo_parts[3][256];
   uint8_t lit_depth[256];
   uint16_t lit_bits[256];
 

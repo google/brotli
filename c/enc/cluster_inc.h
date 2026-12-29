@@ -42,11 +42,11 @@ BROTLI_INTERNAL void FN(BrotliCompareAndPushToQueue)(
   } else {
     double threshold = *num_pairs == 0 ? 1e99 :
         BROTLI_MAX(double, 0.0, pairs[0].cost_diff);
+    const double limit = threshold - p.cost_diff;
     double cost_combo;
-    *tmp = out[idx1];
-    FN(HistogramAddHistogram)(tmp, &out[idx2]);
-    cost_combo = FN(BrotliPopulationCost)(tmp);
-    if (cost_combo < threshold - p.cost_diff) {
+    FN(HistogramSetSum)(tmp, &out[idx1], &out[idx2]);
+    cost_combo = FN(BrotliPopulationCostLimited)(tmp, limit);
+    if (cost_combo < limit) {
       p.cost_combo = cost_combo;
       is_good_pair = BROTLI_TRUE;
     }
@@ -154,16 +154,20 @@ BROTLI_INTERNAL size_t FN(BrotliHistogramCombine)(HistogramType* out,
   return num_clusters;
 })
 
-/* What is the bit cost of moving histogram from cur_symbol to candidate. */
+/* What is the bit cost of moving histogram from cur_symbol to candidate.
+   If it is not less than |limit|, then result is only guaranteed to be not less
+   than |limit| as well. */
 BROTLI_INTERNAL double FN(BrotliHistogramBitCostDistance)(
     const HistogramType* histogram, const HistogramType* candidate,
-    HistogramType* tmp) CODE({
+    HistogramType* tmp, double limit) CODE({
   if (histogram->total_count_ == 0) {
     return 0.0;
   } else {
-    *tmp = *histogram;
-    FN(HistogramAddHistogram)(tmp, candidate);
-    return FN(BrotliPopulationCost)(tmp) - candidate->bit_cost_;
+    /* Margin covers rounding of the subtraction below. */
+    const double cost_limit = (limit + candidate->bit_cost_) * (1.0 + 1e-12);
+    FN(HistogramSetSum)(tmp, histogram, candidate);
+    return FN(BrotliPopulationCostLimited)(tmp, cost_limit) -
+        candidate->bit_cost_;
   }
 })
 
@@ -178,11 +182,13 @@ BROTLI_INTERNAL void FN(BrotliHistogramRemap)(const HistogramType* in,
   for (i = 0; i < in_size; ++i) {
     uint32_t best_out = i == 0 ? symbols[0] : symbols[i - 1];
     double best_bits =
-        FN(BrotliHistogramBitCostDistance)(&in[i], &out[best_out], tmp);
+        FN(BrotliHistogramBitCostDistance)(&in[i], &out[best_out], tmp,
+                                           1e99);
     size_t j;
     for (j = 0; j < num_clusters; ++j) {
       const double cur_bits =
-          FN(BrotliHistogramBitCostDistance)(&in[i], &out[clusters[j]], tmp);
+          FN(BrotliHistogramBitCostDistance)(&in[i], &out[clusters[j]], tmp,
+                                             best_bits);
       if (cur_bits < best_bits) {
         best_bits = cur_bits;
         best_out = clusters[j];

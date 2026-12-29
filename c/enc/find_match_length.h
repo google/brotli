@@ -63,6 +63,21 @@ static BROTLI_INLINE size_t FindMatchLengthWithLimit(const uint8_t* s1,
 }
 #endif
 
+/* Same as FindMatchLengthWithLimit, for places where most matches end within
+   8 bytes. Idea: google/brotli pull request #1641. */
+static BROTLI_INLINE size_t FindShortMatchLength(
+    const uint8_t* s1, const uint8_t* s2, size_t limit) {
+#if defined(BROTLI_TZCNT64) && BROTLI_64_BITS && BROTLI_LITTLE_ENDIAN
+  if (BROTLI_PREDICT_TRUE(limit >= 8)) {
+    const uint64_t x =
+        BROTLI_UNALIGNED_LOAD64LE(s1) ^ BROTLI_UNALIGNED_LOAD64LE(s2);
+    if (BROTLI_PREDICT_TRUE(x != 0)) return (size_t)BROTLI_TZCNT64(x) >> 3;
+    return 8 + FindMatchLengthWithLimit(s1 + 8, s2 + 8, limit - 8);
+  }
+#endif
+  return FindMatchLengthWithLimit(s1, s2, limit);
+}
+
 #if defined(__cplusplus) || defined(c_plusplus)
 }  /* extern "C" */
 #endif

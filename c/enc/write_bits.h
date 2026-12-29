@@ -72,6 +72,88 @@ static BROTLI_INLINE void BrotliWriteBits(size_t n_bits,
 #endif
 }
 
+/* Keeps incomplete byte in a register. BrotliWriteBits has to load what has
+   been just stored, and that makes a long chain of dependent operations.
+
+   Usage: Init, then any number of (up to 56 bits by Put, then Flush), and
+   Finish at the end; storage is the same as after BrotliWriteBits. */
+typedef struct BrotliBitWriter {
+  uint64_t acc;
+  size_t num_bits;
+  uint8_t* next;
+} BrotliBitWriter;
+
+static BROTLI_INLINE BrotliBitWriter BrotliBitWriterInit(
+    size_t pos, uint8_t* array) {
+  BrotliBitWriter w;
+  w.next = &array[pos >> 3];
+  w.num_bits = pos & 7;
+  w.acc = *w.next;
+  return w;
+}
+
+static BROTLI_INLINE void BrotliBitWriterPut(
+    BrotliBitWriter* w, size_t n_bits, uint64_t bits) {
+  BROTLI_DCHECK((bits >> n_bits) == 0);
+  BROTLI_DCHECK(w->num_bits + n_bits < 64);
+  w->acc |= bits << w->num_bits;
+  w->num_bits += n_bits;
+}
+
+static BROTLI_INLINE void BrotliBitWriterFlush(BrotliBitWriter* w) {
+  BROTLI_UNALIGNED_STORE64LE(w->next, w->acc);
+  w->next += w->num_bits >> 3;
+  w->acc >>= w->num_bits & ~(size_t)7;
+  w->num_bits &= 7;
+}
+
+static BROTLI_INLINE size_t BrotliBitWriterFinish(
+    const BrotliBitWriter* w, const uint8_t* array) {
+  return ((size_t)(w->next - array) << 3) + w->num_bits;
+}
+
+/* Writes |len| symbols with the given prefix code.
+   REQUIRES: depth[x] <= 15; everything is flushed. Leaves it flushed. */
+static BROTLI_INLINE void BrotliBitWriterPutSymbols(
+    BrotliBitWriter* w, const uint8_t* BROTLI_RESTRICT symbols, size_t len,
+    const uint8_t* BROTLI_RESTRICT depth,
+    const uint16_t* BROTLI_RESTRICT bits) {
+  for (; len >= 3; len -= 3) {
+    BrotliBitWriterPut(w, depth[symbols[0]], bits[symbols[0]]);
+    BrotliBitWriterPut(w, depth[symbols[1]], bits[symbols[1]]);
+    BrotliBitWriterPut(w, depth[symbols[2]], bits[symbols[2]]);
+    BrotliBitWriterFlush(w);
+    symbols += 3;
+  }
+  if (len != 0) {
+    BrotliBitWriterPut(w, depth[symbols[0]], bits[symbols[0]]);
+    if (len == 2) BrotliBitWriterPut(w, depth[symbols[1]], bits[symbols[1]]);
+    BrotliBitWriterFlush(w);
+  }
+}
+
+/* Same as BrotliBitWriterPutSymbols, but REQUIRES: depth[x] <= 14.
+   Idea of 4 symbols per flush: google/brotli pull request #1641. */
+static BROTLI_INLINE void BrotliBitWriterPutShortSymbols(
+    BrotliBitWriter* w, const uint8_t* BROTLI_RESTRICT symbols, size_t len,
+    const uint8_t* BROTLI_RESTRICT depth,
+    const uint16_t* BROTLI_RESTRICT bits) {
+  for (; len >= 4; len -= 4) {
+    BrotliBitWriterPut(w, depth[symbols[0]], bits[symbols[0]]);
+    BrotliBitWriterPut(w, depth[symbols[1]], bits[symbols[1]]);
+    BrotliBitWriterPut(w, depth[symbols[2]], bits[symbols[2]]);
+    BrotliBitWriterPut(w, depth[symbols[3]], bits[symbols[3]]);
+    BrotliBitWriterFlush(w);
+    symbols += 4;
+  }
+  if (len != 0) {
+    BrotliBitWriterPut(w, depth[symbols[0]], bits[symbols[0]]);
+    if (len >= 2) BrotliBitWriterPut(w, depth[symbols[1]], bits[symbols[1]]);
+    if (len == 3) BrotliBitWriterPut(w, depth[symbols[2]], bits[symbols[2]]);
+    BrotliBitWriterFlush(w);
+  }
+}
+
 static BROTLI_INLINE void BrotliWriteBitsPrepareStorage(
     size_t pos, uint8_t* array) {
   BROTLI_LOG(("WriteBitsPrepareStorage            %10d\n", (int)pos));

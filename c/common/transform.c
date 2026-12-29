@@ -12,7 +12,10 @@ extern "C" {
 #endif
 
 /* RFC 7932 transforms string data */
-static const BROTLI_MODEL("small") char kPrefixSuffix[217] =
+#define PREFIX_SUFFIX_SIZE 217
+/* Zero padding makes it safe to load 8 bytes of any item at once; see
+   BrotliTransforms::prefix_suffix. */
+static const BROTLI_MODEL("small") char kPrefixSuffix[PREFIX_SUFFIX_SIZE + 8] =
       "\1 \2, \10 of the \4 of \2s \1.\5 and \4 "
 /* 0x  _0 _2  __5        _E    _3  _6 _8     _E */
       "in \1\"\4 to \2\">\1\n\2. \1]\5 for \3 a \6 "
@@ -163,7 +166,7 @@ static const BROTLI_MODEL("small") uint8_t kTransformsData[] = {
 
 static const BROTLI_MODEL("small")
 BrotliTransforms kBrotliTransforms = {
-  sizeof(kPrefixSuffix),
+  PREFIX_SUFFIX_SIZE,
   (const uint8_t*)kPrefixSuffix,
   kPrefixSuffixMap,
   sizeof(kTransformsData) / (3 * sizeof(kTransformsData[0])),

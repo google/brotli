@@ -82,6 +82,7 @@ BROTLI_BOOL BrotliDecoderStateInit(BrotliDecoderState* s,
   s->insert_copy_hgroup.htrees = NULL;
   s->distance_hgroup.codes = NULL;
   s->distance_hgroup.htrees = NULL;
+  s->fast_tables = NULL;
 
   s->is_last_metablock = 0;
   s->is_uncompressed = 0;
@@ -141,6 +142,7 @@ void BrotliDecoderStateMetablockBegin(BrotliDecoderState* s) {
   s->insert_copy_hgroup.htrees = NULL;
   s->distance_hgroup.codes = NULL;
   s->distance_hgroup.htrees = NULL;
+  s->fast_tables = NULL;
 }
 
 void BrotliDecoderStateCleanupAfterMetablock(BrotliDecoderState* s) {
@@ -150,6 +152,7 @@ void BrotliDecoderStateCleanupAfterMetablock(BrotliDecoderState* s) {
   BROTLI_DECODER_FREE(s, s->literal_hgroup.htrees);
   BROTLI_DECODER_FREE(s, s->insert_copy_hgroup.htrees);
   BROTLI_DECODER_FREE(s, s->distance_hgroup.htrees);
+  BROTLI_DECODER_FREE(s, s->fast_tables);
 }
 
 void BrotliDecoderStateCleanup(BrotliDecoderState* s) {

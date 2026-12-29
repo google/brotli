@@ -5,21 +5,26 @@
    See file LICENSE for detail or copy at https://opensource.org/licenses/MIT
 */
 
-/* template parameters: EXPORT_FN, FN */
+/* template parameters: EXPORT_FN, FN, SPLIT_BY_BLOCK_BITS, SPLIT_BY_TAGS,
+   PLAIN_LOOP */
 
-static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
+/* |plain| is a compile time constant: no base64 mode, no custom dictionaries
+   and default distance parameters. Idea of a separate loop for this common
+   case: google/brotli pull request #1639. */
+static BROTLI_INLINE void EXPORT_FN(CreateBackwardReferencesImpl)(
+    HASHER()* BROTLI_RESTRICT privat, const BROTLI_BOOL plain,
     size_t num_bytes, size_t position,
     const uint8_t* ringbuffer, size_t ringbuffer_mask,
     ContextLut literal_context_lut, const BrotliEncoderParams* params,
     Hasher* hasher, int* dist_cache, size_t* last_insert_len,
     Command* commands, size_t* num_commands, size_t* num_literals) {
-  HASHER()* privat = &hasher->privat.FN(_);
   /* Set maximum distance, see section 9.1. of the spec. */
   const size_t max_backward_limit = BROTLI_MAX_BACKWARD_LIMIT(params->lgwin);
   const size_t position_offset = params->stream_offset;
 
   const Command* const orig_commands = commands;
   size_t insert_length = *last_insert_len;
+  size_t total_literals = 0;
   const size_t pos_end = position + num_bytes;
   const size_t store_end = num_bytes >= FN(StoreLookahead)() ?
       position + num_bytes - FN(StoreLookahead)() + 1 : position;
@@ -28,23 +33,31 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
   const size_t random_heuristics_window_size =
       LiteralSpreeLengthForSparseSearch(params);
   size_t apply_random_heuristics = position + random_heuristics_window_size;
-  const size_t gap = params->dictionary.compound.total_size;
+  const size_t gap = plain ? 0 : params->dictionary.compound.total_size;
+  const BROTLI_BOOL context_based = TO_BROTLI_BOOL(
+      !plain && params->dictionary.contextual.context_based);
+  const BROTLI_BOOL extensive = TO_BROTLI_BOOL(
+      params->quality >= MIN_QUALITY_FOR_EXTENSIVE_REFERENCE_SEARCH);
 
   /* Minimum score to accept a backward reference. */
   const score_t kMinScore = BROTLI_SCORE_BASE + 100;
+  const size_t max_dist = params->dist.max_distance;
+  const size_t postfix_bits = plain ? 0 : params->dist.distance_postfix_bits;
+  const size_t direct_codes =
+      plain ? 0 : params->dist.num_direct_distance_codes;
 
   FN(PrepareDistanceCache)(privat, dist_cache);
 
   size_t next_base64_pos = pos_end;
   /* End of a payload whose trigger was covered by a backward reference. */
   size_t base64_end = 0;
-  if (params->base64_mode &&
+  if (!plain && params->base64_mode &&
       hasher->common.num_base64_regions < params->max_base64_regions) {
     next_base64_pos =
         FindNextBase64Trigger(ringbuffer, ringbuffer_mask, position, pos_end);
   }
   while (position + FN(HashTypeLength)() < pos_end) {
-    if (position >= next_base64_pos) {
+    if (!plain && position >= next_base64_pos) {
       if (position > next_base64_pos) {
         /* A previous backward match jumped over the trigger position. Note
            where that payload ends, then find the next trigger. */
@@ -131,7 +144,7 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
         }
         InitCommand(commands++, &params->dist, insert_length, copy_len, 0,
                     distance_code);
-        *num_literals += insert_length;
+        total_literals += insert_length;
         insert_length = 0;
         position = scan_pos;
         apply_random_heuristics =
@@ -166,7 +179,7 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
       }
     }
   skip_base64_trigger:;
-    if (position < base64_end && position > apply_random_heuristics) {
+    if (!plain && position < base64_end && position > apply_random_heuristics) {
       /* No backward reference for a while inside the payload: the rest of it
          is high-entropy (e.g. image data). Emit it as literals without
          searching. */
@@ -182,7 +195,7 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
     int dict_id = 0;
     uint8_t p1 = 0;
     uint8_t p2 = 0;
-    if (params->dictionary.contextual.context_based) {
+    if (context_based) {
       p1 = position >= 1 ?
           ringbuffer[(size_t)(position - 1) & ringbuffer_mask] : 0;
       p2 = position >= 2 ?
@@ -196,11 +209,11 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
     sr.score = kMinScore;
     FN(FindLongestMatch)(privat, params->dictionary.contextual.dict[dict_id],
         ringbuffer, ringbuffer_mask, dist_cache, position, max_length,
-        max_distance, dictionary_start + gap, params->dist.max_distance, &sr);
+        max_distance, dictionary_start + gap, max_dist, &sr);
     if (ENABLE_COMPOUND_DICTIONARY && position >= base64_end) {
       LookupCompoundDictionaryMatch(&params->dictionary.compound, ringbuffer,
           ringbuffer_mask, dist_cache, position, max_length,
-          dictionary_start, params->dist.max_distance, &sr);
+          dictionary_start, max_dist, &sr);
     }
     if (sr.score > kMinScore) {
       /* Found a match. Let's look for something even better ahead. */
@@ -209,15 +222,14 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
       for (;; --max_length) {
         const score_t cost_diff_lazy = 175;
         HasherSearchResult sr2;
-        sr2.len = params->quality < MIN_QUALITY_FOR_EXTENSIVE_REFERENCE_SEARCH ?
-            BROTLI_MIN(size_t, sr.len - 1, max_length) : 0;
+        sr2.len = extensive ? 0 : BROTLI_MIN(size_t, sr.len - 1, max_length);
         sr2.len_code_delta = 0;
         sr2.distance = 0;
         sr2.score = kMinScore;
         max_distance = BROTLI_MIN(size_t, position + 1, max_backward_limit);
         dictionary_start = BROTLI_MIN(size_t,
             position + 1 + position_offset, max_backward_limit);
-        if (params->dictionary.contextual.context_based) {
+        if (context_based) {
           p2 = p1;
           p1 = ringbuffer[position & ringbuffer_mask];
           dict_id = params->dictionary.contextual.context_map[
@@ -226,13 +238,12 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
         FN(FindLongestMatch)(privat,
             params->dictionary.contextual.dict[dict_id],
             ringbuffer, ringbuffer_mask, dist_cache, position + 1, max_length,
-            max_distance, dictionary_start + gap, params->dist.max_distance,
-            &sr2);
+            max_distance, dictionary_start + gap, max_dist, &sr2);
         if (ENABLE_COMPOUND_DICTIONARY && position + 1 >= base64_end) {
           LookupCompoundDictionaryMatch(
               &params->dictionary.compound, ringbuffer,
               ringbuffer_mask, dist_cache, position + 1, max_length,
-              dictionary_start, params->dist.max_distance, &sr2);
+              dictionary_start, max_dist, &sr2);
         }
         if (sr2.score >= sr.score + cost_diff_lazy) {
           /* Ok, let's just write one byte for now and start a match from the
@@ -263,10 +274,10 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
           dist_cache[0] = (int)sr.distance;
           FN(PrepareDistanceCache)(privat, dist_cache);
         }
-        InitCommand(commands++, &params->dist, insert_length,
-            sr.len, sr.len_code_delta, distance_code);
+        InitCommandWithDistanceParams(commands++, direct_codes, postfix_bits,
+            insert_length, sr.len, sr.len_code_delta, distance_code);
       }
-      *num_literals += insert_length;
+      total_literals += insert_length;
       insert_length = 0;
       /* Put the hash keys into the table, if there are enough bytes left.
          Depending on the hasher implementation, it can push all positions
@@ -323,5 +334,96 @@ static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
   }
   insert_length += pos_end - position;
   *last_insert_len = insert_length;
+  *num_literals += total_literals;
   *num_commands += (size_t)(commands - orig_commands);
 }
+
+#define BROTLI_CALL_IMPL_(P, PLAIN)                                          \
+  EXPORT_FN(CreateBackwardReferencesImpl)(                                   \
+      (P), PLAIN, num_bytes, position, ringbuffer, ringbuffer_mask,          \
+      literal_context_lut, params, hasher, dist_cache, last_insert_len,      \
+      commands, num_commands, num_literals)
+#if !PLAIN_LOOP
+#define BROTLI_CALL_IMPL(P) BROTLI_CALL_IMPL_(P, BROTLI_FALSE);
+#else
+#define BROTLI_CALL_IMPL(P)                                                  \
+  if (!params->base64_mode && !params->dictionary.contextual.context_based &&\
+      params->dictionary.compound.total_size == 0 &&                         \
+      params->dist.distance_postfix_bits == 0 &&                             \
+      params->dist.num_direct_distance_codes == 0) {                         \
+    BROTLI_CALL_IMPL_(P, BROTLI_TRUE);                                       \
+  } else {                                                                   \
+    BROTLI_CALL_IMPL_(P, BROTLI_FALSE);                                      \
+  }
+#endif
+
+#if SPLIT_BY_BLOCK_BITS
+/* Private copy of the hasher with sizes known at compile time. Besides that,
+   compiler sees that writes to the tables do not change the hasher. */
+#if SPLIT_BY_TAGS
+#define BROTLI_CALL_FOR_TAGS                                                 \
+  if (privat.use_tags_) {                                                    \
+    privat.use_tags_ = BROTLI_TRUE;                                          \
+    BROTLI_CALL_IMPL(&privat)                                                \
+    return;                                                                  \
+  }                                                                          \
+  privat.use_tags_ = BROTLI_FALSE;
+#else
+#define BROTLI_CALL_FOR_TAGS
+#endif
+#define BROTLI_DEFINE_FOR_BLOCK_BITS(BITS, DISTANCES)                         \
+static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferencesB ## BITS ## _)( \
+    size_t num_bytes, size_t position,                                       \
+    const uint8_t* ringbuffer, size_t ringbuffer_mask,                       \
+    ContextLut literal_context_lut, const BrotliEncoderParams* params,       \
+    Hasher* hasher, int* dist_cache, size_t* last_insert_len,                \
+    Command* commands, size_t* num_commands, size_t* num_literals) {         \
+  HASHER() privat = hasher->privat.FN(_);                                    \
+  privat.block_bits_ = BITS;                                                 \
+  privat.block_size_ = (size_t)1 << BITS;                                    \
+  privat.block_mask_ = (1u << BITS) - 1;                                     \
+  privat.num_last_distances_to_check_ = DISTANCES;                           \
+  BROTLI_CALL_FOR_TAGS                                                       \
+  BROTLI_CALL_IMPL(&privat)                                                  \
+}
+BROTLI_DEFINE_FOR_BLOCK_BITS(4, 4)
+BROTLI_DEFINE_FOR_BLOCK_BITS(5, 4)
+BROTLI_DEFINE_FOR_BLOCK_BITS(6, 10)
+BROTLI_DEFINE_FOR_BLOCK_BITS(7, 10)
+BROTLI_DEFINE_FOR_BLOCK_BITS(8, 16)
+#undef BROTLI_DEFINE_FOR_BLOCK_BITS
+#undef BROTLI_CALL_FOR_TAGS
+#endif
+
+static BROTLI_NOINLINE void EXPORT_FN(CreateBackwardReferences)(
+    size_t num_bytes, size_t position,
+    const uint8_t* ringbuffer, size_t ringbuffer_mask,
+    ContextLut literal_context_lut, const BrotliEncoderParams* params,
+    Hasher* hasher, int* dist_cache, size_t* last_insert_len,
+    Command* commands, size_t* num_commands, size_t* num_literals) {
+#if SPLIT_BY_TAGS
+  FN(UpdateTags)(&hasher->privat.FN(_), ringbuffer, ringbuffer_mask, num_bytes,
+      position);
+#endif
+#if SPLIT_BY_BLOCK_BITS
+#define BROTLI_CASE(BITS, DISTANCES)                                         \
+  if (hasher->privat.FN(_).block_bits_ == BITS &&                            \
+      hasher->privat.FN(_).num_last_distances_to_check_ == DISTANCES) {      \
+    EXPORT_FN(CreateBackwardReferencesB ## BITS ## _)(                       \
+        num_bytes, position, ringbuffer, ringbuffer_mask,                    \
+        literal_context_lut, params, hasher, dist_cache, last_insert_len,    \
+        commands, num_commands, num_literals);                               \
+    return;                                                                  \
+  }
+  BROTLI_CASE(4, 4)
+  BROTLI_CASE(5, 4)
+  BROTLI_CASE(6, 10)
+  BROTLI_CASE(7, 10)
+  BROTLI_CASE(8, 16)
+#undef BROTLI_CASE
+#endif
+  BROTLI_CALL_IMPL(&hasher->privat.FN(_))
+}
+
+#undef BROTLI_CALL_IMPL
+#undef BROTLI_CALL_IMPL_

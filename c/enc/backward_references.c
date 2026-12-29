@@ -145,6 +145,9 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 
 #define PREFIX() N
 #define ENABLE_COMPOUND_DICTIONARY 0
+#define SPLIT_BY_BLOCK_BITS 0
+#define SPLIT_BY_TAGS 0
+#define PLAIN_LOOP 1
 
 #define HASHER() H2
 /* NOLINTNEXTLINE(build/include) */
@@ -162,14 +165,29 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 #undef HASHER
 
 #define HASHER() H5
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 1
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 0
 #undef HASHER
 
 #define HASHER() H6
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 1
+#undef SPLIT_BY_TAGS
+#define SPLIT_BY_TAGS BROTLI_TAG_SCAN
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef SPLIT_BY_TAGS
+#define SPLIT_BY_TAGS 0
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 0
 #undef HASHER
+
+#undef PLAIN_LOOP
+#define PLAIN_LOOP 0
 
 #define HASHER() H40
 /* NOLINTNEXTLINE(build/include) */
@@ -187,8 +205,12 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 #undef HASHER
 
 #define HASHER() H54
+#undef PLAIN_LOOP
+#define PLAIN_LOOP 1
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef PLAIN_LOOP
+#define PLAIN_LOOP 0
 #undef HASHER
 
 #define HASHER() H35
@@ -208,8 +230,12 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 
 #if defined(BROTLI_MAX_SIMD_QUALITY)
 #define HASHER() H58
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 1
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 0
 #undef HASHER
 
 #define HASHER() H59
@@ -218,8 +244,12 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 #undef HASHER
 
 #define HASHER() H68
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 1
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef SPLIT_BY_BLOCK_BITS
+#define SPLIT_BY_BLOCK_BITS 0
 #undef HASHER
 #endif
 
@@ -281,6 +311,9 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 
 #undef ENABLE_COMPOUND_DICTIONARY
 #undef PREFIX
+#undef SPLIT_BY_BLOCK_BITS
+#undef SPLIT_BY_TAGS
+#undef PLAIN_LOOP
 
 #undef EXPORT_FN
 #undef FN

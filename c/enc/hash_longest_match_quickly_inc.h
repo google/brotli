@@ -157,6 +157,16 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
   const size_t cur_ix_masked = cur_ix & ring_buffer_mask;
   /* TODO: compare 4 bytes at once (and set the minimum best len to 4) */
   int compare_char = data[cur_ix_masked + best_len_in];
+#if BROTLI_UNALIGNED_SLOW
+#define BROTLI_MIGHT_MATCH(IX) (compare_char == data[(IX) + best_len])
+#else
+  /* Matches shorter than 4 are never accepted. Joint condition; separate ones
+     are poorly predictable. */
+  const uint32_t first4 = BrotliUnalignedRead32(&data[cur_ix_masked]);
+#define BROTLI_MIGHT_MATCH(IX)                              \
+  (((uint32_t)(compare_char ^ data[(IX) + best_len]) |      \
+    (first4 ^ BrotliUnalignedRead32(&data[(IX)]))) == 0)
+#endif
   size_t key = FN(HashBytes)(&data[cur_ix_masked]);
   size_t key_out;
   score_t min_score = out->score;
@@ -166,9 +176,20 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
   size_t prev_ix = cur_ix - cached_backward;
 
   out->len_code_delta = 0;
+  if (BUCKET_SWEEP == 4 && !BROTLI_UNALIGNED_SLOW) {
+    /* Big table. Next position is almost always the next one to be searched. */
+    const size_t next_key = FN(HashBytes)(&data[cur_ix_masked + 1]);
+    PREFETCH_L1(&buckets[next_key]);
+    PREFETCH_L1(&buckets[(next_key + 16) & BUCKET_MASK]);
+  }
+  if (BUCKET_SWEEP <= 2 && !BROTLI_UNALIGNED_SLOW) {
+    /* Small table: it is in the cache, but the next candidate may be not. */
+    const size_t next_key = FN(HashBytes)(&data[cur_ix_masked + 1]);
+    PREFETCH_L1(&data[buckets[next_key] & (uint32_t)ring_buffer_mask]);
+  }
   if (prev_ix < cur_ix && cached_backward <= max_backward) {
     prev_ix &= (uint32_t)ring_buffer_mask;
-    if (compare_char == data[prev_ix + best_len]) {
+    if (BROTLI_MIGHT_MATCH(prev_ix)) {
       const size_t len = FindMatchLengthWithLimit(
           &data[prev_ix], &data[cur_ix_masked], max_length);
       if (len >= 4) {
@@ -228,7 +249,7 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
       prev_ix = buckets[keys[i]];
       backward = cur_ix - prev_ix;
       prev_ix &= (uint32_t)ring_buffer_mask;
-      if (compare_char != data[prev_ix + best_len]) {
+      if (!BROTLI_MIGHT_MATCH(prev_ix)) {
         continue;
       }
       if (BROTLI_PREDICT_FALSE(backward == 0 || backward > max_backward)) {
@@ -250,7 +271,11 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
       }
     }
   }
-  if (USE_DICTIONARY && min_score == out->score) {
+  /* Same test as in SearchInStaticDictionary, without the call.
+     Idea: google/brotli pull request #1639. */
+  if (USE_DICTIONARY && min_score == out->score &&
+      self->common->dict_num_matches >=
+          (self->common->dict_num_lookups >> 7)) {
     SearchInStaticDictionary(dictionary,
         self->common, &data[cur_ix_masked], max_length, dictionary_distance,
         max_distance, out, BROTLI_TRUE);
@@ -260,6 +285,7 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
   }
 }
 
+#undef BROTLI_MIGHT_MATCH
 #undef BUCKET_SWEEP_MASK
 #undef BUCKET_SWEEP
 #undef BUCKET_MASK

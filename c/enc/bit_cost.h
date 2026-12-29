@@ -20,10 +20,16 @@ BROTLI_INTERNAL double BrotliBitsEntropy(
     const uint32_t* population, size_t size);
 BROTLI_INTERNAL double BrotliPopulationCostLiteral(
     const HistogramLiteral* histogram);
+BROTLI_INTERNAL double BrotliPopulationCostLimitedLiteral(
+    const HistogramLiteral* histogram, double limit);
 BROTLI_INTERNAL double BrotliPopulationCostCommand(
     const HistogramCommand* histogram);
+BROTLI_INTERNAL double BrotliPopulationCostLimitedCommand(
+    const HistogramCommand* histogram, double limit);
 BROTLI_INTERNAL double BrotliPopulationCostDistance(
     const HistogramDistance* histogram);
+BROTLI_INTERNAL double BrotliPopulationCostLimitedDistance(
+    const HistogramDistance* histogram, double limit);
 
 #if defined(__cplusplus) || defined(c_plusplus)
 }  /* extern "C" */

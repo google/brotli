@@ -169,6 +169,7 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
   score_t best_score = out->score;
   size_t best_len = out->len;
   size_t i;
+  uint32_t distances;
   /* Precalculate the hash key and prefetch the bucket. */
   const uint32_t key =
       FN(HashBytes)(&data[cur_ix_masked], self->hash_shift_);
@@ -179,8 +180,11 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
   out->len_code_delta = 0;
 
   /* Try last distance first. */
-  for (i = 0; i < (size_t)self->num_last_distances_to_check_; ++i) {
-    const size_t backward = (size_t)distance_cache[i];
+  distances = LastDistanceMask(data, ring_buffer_mask, distance_cache, cur_ix,
+      (size_t)self->num_last_distances_to_check_);
+  for (; distances != 0; distances &= distances - 1) {
+    const size_t distance_ix = LowestBit(distances);
+    const size_t backward = (size_t)distance_cache[distance_ix];
     size_t prev_ix = (size_t)(cur_ix - backward);
     if (prev_ix >= cur_ix) {
       continue;
@@ -201,13 +205,15 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
       const size_t len = FindMatchLengthWithLimit(&data[prev_ix],
                                                   &data[cur_ix_masked],
                                                   max_length);
-      if (len >= 3 || (len == 2 && i < 2)) {
+      if (len >= 3 || (len == 2 && distance_ix < 2)) {
         /* Comparing for >= 2 does not change the semantics, but just saves for
            a few unnecessary binary logarithms in backward reference score,
            since we are not interested in such short matches. */
         score_t score = BackwardReferenceScoreUsingLastDistance(len);
         if (best_score < score) {
-          if (i != 0) score -= BackwardReferencePenaltyUsingLastDistance(i);
+          if (distance_ix != 0) {
+            score -= BackwardReferencePenaltyUsingLastDistance(distance_ix);
+          }
           if (best_score < score) {
             best_score = score;
             best_len = len;
@@ -228,15 +234,24 @@ static BROTLI_INLINE void FN(FindLongestMatch)(
     const size_t down =
         (num[key] > self->block_size_) ? (num[key] - self->block_size_) : 0u;
     for (i = num[key]; i > down;) {
-      size_t prev_ix = bucket[--i & self->block_mask_];
-      const size_t backward = cur_ix - prev_ix;
+      size_t prev_ix;
+      size_t backward;
+      if (cur_ix_masked + best_len > ring_buffer_mask) {
+        break;
+      }
+      if (BROTLI_PREDICT_TRUE(best_len <= BROTLI_MAX_LEN_FOR_CANDIDATE_SCAN)) {
+        i = FindNextCandidate(bucket, i, down, self->block_mask_,
+            &data[best_len - 3],
+            BrotliUnalignedRead32(&data[cur_ix_masked + best_len - 3]),
+            (uint32_t)ring_buffer_mask, (uint32_t)(cur_ix - max_backward));
+        if (i <= down) break;
+      }
+      prev_ix = bucket[--i & self->block_mask_];
+      backward = cur_ix - prev_ix;
       if (BROTLI_PREDICT_FALSE(backward > max_backward)) {
         break;
       }
       prev_ix &= ring_buffer_mask;
-      if (cur_ix_masked + best_len > ring_buffer_mask) {
-        break;
-      }
       if (prev_ix + best_len > ring_buffer_mask ||
           /* compare 4 bytes ending at best_len + 1 */
           BrotliUnalignedRead32(&data[cur_ix_masked + best_len - 3]) !=

@@ -16,6 +16,7 @@
 #include "compound_dictionary.h"
 #include "encoder_dict.h"
 #include "fast_log.h"
+#include "find_candidate.h"
 #include "find_match_length.h"
 #include "hash_base.h"
 #include "matching_tag_mask.h"
@@ -23,6 +24,12 @@
 #include "params.h"
 #include "quality.h"
 #include "static_dict.h"
+
+#if defined(BROTLI_TARGET_NEON) && defined(BROTLI_TARGET_ARMV8_64)
+#include <arm_neon.h>
+#elif defined(BROTLI_TARGET_SSE2)
+#include <emmintrin.h>
+#endif
 
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
@@ -39,6 +46,8 @@ typedef struct {
    * "composite" hasher uses up to 4 allocations.
    */
   void* extra[4];
+  /* What was allocated for |extra|, which is aligned. */
+  void* extra_alloc[4];
 
   /**
    * False before the first invocation of HasherSetup (where "extra" memory)
@@ -97,6 +106,45 @@ static BROTLI_INLINE void PrepareDistanceCache(
       distance_cache[15] = next_last_distance + 3;
     }
   }
+}
+
+/* Finds which of the last distances give a match worth looking at: at least 2
+   bytes for the first two, at least 3 bytes for the others. Testing them one by
+   one costs a poorly predictable branch per distance.
+   Invalid distances are reported as matches; caller has to skip them. */
+static BROTLI_INLINE uint32_t LastDistanceMask(
+    const uint8_t* BROTLI_RESTRICT data, const size_t ring_buffer_mask,
+    const int* BROTLI_RESTRICT distance_cache, const size_t cur_ix,
+    const size_t num_distances) {
+  const uint32_t current = BROTLI_UNALIGNED_LOAD32LE(
+      &data[cur_ix & ring_buffer_mask]);
+  uint32_t result = 0;
+  size_t i;
+  for (i = 0; i < num_distances; ++i) {
+    const size_t prev_ix = cur_ix - (size_t)distance_cache[i];
+    /* Ring-buffer could be allocated only partially, so it is not allowed to
+       touch data at invalid distances. */
+    const size_t safe_ix = (prev_ix < cur_ix) ? prev_ix : cur_ix;
+    const uint32_t diff = current ^
+        BROTLI_UNALIGNED_LOAD32LE(&data[safe_ix & ring_buffer_mask]);
+    const uint32_t mismatch = diff << (i < 2 ? 16 : 8);
+    result |= (uint32_t)(mismatch == 0) << i;
+  }
+  return result;
+}
+
+/* Index of the lowest bit set; REQUIRES: mask != 0. */
+static BROTLI_INLINE size_t LowestBit(uint32_t mask) {
+#if defined(BROTLI_TZCNT64)
+  return (size_t)BROTLI_TZCNT64((uint64_t)mask);
+#else
+  size_t result = 0;
+  while ((mask & 1) == 0) {
+    mask >>= 1;
+    ++result;
+  }
+  return result;
+#endif
 }
 
 #define BROTLI_LITERAL_BYTE_SCORE 135
@@ -237,6 +285,78 @@ static BROTLI_INLINE size_t BackwardMatchLengthCode(const BackwardMatch* self) {
 
 #define EXPAND_CAT(a, b) CAT(a, b)
 #define CAT(a, b) a ## b
+/* Looks for 2-byte matches at distances [1..|max_backward|), |max_backward| is
+   either 16 or 64. Match at distance D is denoted by bit 64 - D.
+   REQUIRES: 64 bytes before |s| are accessible. */
+#if BROTLI_BYTES_IN_WORD
+static BROTLI_INLINE uint64_t ShortMatchMaskC(
+    const uint8_t* s, size_t max_backward) {
+  const uint64_t b0 = BROTLI_SPLAT_BYTE(s[0]);
+  const uint64_t b1 = BROTLI_SPLAT_BYTE(s[1]);
+  uint64_t result = 0;
+  size_t i;
+  for (i = 64 - max_backward; i < 64; i += 8) {
+    const uint8_t* p = s + i - 64;
+    /* A byte is 0 if both bytes of the pair match. */
+    const uint64_t x = (BrotliUnalignedRead64(p) ^ b0) |
+                       (BrotliUnalignedRead64(p + 1) ^ b1);
+    result |= (uint64_t)BrotliZeroByteMask(x) << i;
+  }
+  return result & ~((uint64_t)1 << (64 - max_backward));
+}
+#endif
+
+#if defined(BROTLI_TARGET_NEON) && defined(BROTLI_TARGET_ARMV8_64) && \
+    BROTLI_LITTLE_ENDIAN && BROTLI_GNUC_HAS_BUILTIN(__builtin_clz, 3, 4, 0)
+#define BROTLI_SHORT_MATCH_MASK 1
+static BROTLI_INLINE uint64_t ShortMatchMask(
+    const uint8_t* s, size_t max_backward) {
+  static const uint8_t kBit[16] = {
+      1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t bit = vld1q_u8(kBit);
+  const uint8x16_t b0 = vld1q_dup_u8(s);
+  const uint8x16_t b1 = vld1q_dup_u8(s + 1);
+#define BROTLI_MATCH_16(D) vandq_u8(bit, vandq_u8( \
+      vceqq_u8(vld1q_u8(s - (D)), b0), vceqq_u8(vld1q_u8(s - (D) + 1), b1)))
+  uint8x16_t m0 = BROTLI_MATCH_16(16);
+  if (max_backward == 16) {
+    m0 = vpaddq_u8(m0, m0);
+    m0 = vpaddq_u8(m0, m0);
+    m0 = vpaddq_u8(m0, m0);
+    return (uint64_t)(vgetq_lane_u16(vreinterpretq_u16_u8(m0), 0) & 0xFFFEu)
+        << 48;
+  }
+  m0 = vpaddq_u8(vpaddq_u8(BROTLI_MATCH_16(64), BROTLI_MATCH_16(48)),
+                 vpaddq_u8(BROTLI_MATCH_16(32), m0));
+  m0 = vpaddq_u8(m0, m0);
+  return vgetq_lane_u64(vreinterpretq_u64_u8(m0), 0) & ~(uint64_t)1;
+#undef BROTLI_MATCH_16
+}
+#elif defined(BROTLI_TARGET_SSE2)
+#define BROTLI_SHORT_MATCH_MASK 1
+static BROTLI_INLINE uint64_t ShortMatchMask(
+    const uint8_t* s, size_t max_backward) {
+  const __m128i b0 = _mm_set1_epi8((char)s[0]);
+  const __m128i b1 = _mm_set1_epi8((char)s[1]);
+  uint64_t result = 0;
+  size_t i;
+  for (i = 64 - max_backward; i < 64; i += 16) {
+    const uint8_t* p = s + i - 64;
+    const __m128i eq = _mm_and_si128(
+        _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)(const void*)p), b0),
+        _mm_cmpeq_epi8(
+            _mm_loadu_si128((const __m128i*)(const void*)(p + 1)), b1));
+    result |= (uint64_t)(uint32_t)_mm_movemask_epi8(eq) << i;
+  }
+  return result & ~((uint64_t)1 << (64 - max_backward));
+}
+#elif BROTLI_BYTES_IN_WORD
+#define BROTLI_SHORT_MATCH_MASK 1
+#define ShortMatchMask ShortMatchMaskC
+#else
+#define BROTLI_SHORT_MATCH_MASK 0
+#endif
+
 #define FN(X) EXPAND_CAT(X, HASHER())
 
 #define HASHER() H10
@@ -420,6 +540,8 @@ typedef struct {
   } privat;
 } Hasher;
 
+#define BROTLI_HASHER_ALIGNMENT 64
+
 /* MUST be invoked before any other method. */
 static BROTLI_INLINE void HasherInit(Hasher* hasher) {
   hasher->common.is_setup_ = BROTLI_FALSE;
@@ -427,14 +549,21 @@ static BROTLI_INLINE void HasherInit(Hasher* hasher) {
   hasher->common.extra[1] = NULL;
   hasher->common.extra[2] = NULL;
   hasher->common.extra[3] = NULL;
+  hasher->common.extra_alloc[0] = NULL;
+  hasher->common.extra_alloc[1] = NULL;
+  hasher->common.extra_alloc[2] = NULL;
+  hasher->common.extra_alloc[3] = NULL;
   hasher->common.base64_regions = NULL;
 }
 
 static BROTLI_INLINE void DestroyHasher(MemoryManager* m, Hasher* hasher) {
-  if (hasher->common.extra[0] != NULL) BROTLI_FREE(m, hasher->common.extra[0]);
-  if (hasher->common.extra[1] != NULL) BROTLI_FREE(m, hasher->common.extra[1]);
-  if (hasher->common.extra[2] != NULL) BROTLI_FREE(m, hasher->common.extra[2]);
-  if (hasher->common.extra[3] != NULL) BROTLI_FREE(m, hasher->common.extra[3]);
+  size_t i;
+  for (i = 0; i < 4; ++i) {
+    if (hasher->common.extra_alloc[i] != NULL) {
+      BROTLI_FREE(m, hasher->common.extra_alloc[i]);
+    }
+    hasher->common.extra[i] = NULL;
+  }
   if (hasher->common.base64_regions != NULL) {
     BROTLI_FREE(m, hasher->common.base64_regions);
   }
@@ -472,8 +601,17 @@ static BROTLI_INLINE void HasherSetup(MemoryManager* m, Hasher* hasher,
     HasherSize(params, one_shot, input_size, alloc_size);
     for (i = 0; i < 4; ++i) {
       if (alloc_size[i] == 0) continue;
-      hasher->common.extra[i] = BROTLI_ALLOC(m, uint8_t, alloc_size[i]);
-      if (BROTLI_IS_OOM(m) || BROTLI_IS_NULL(hasher->common.extra[i])) return;
+      /* Tables start at a cache line, so that a bucket of 64 bytes, or a
+         multiple of it, does not reach into one line more than needed. Memory
+         of malloc is often 16 bytes off. */
+      hasher->common.extra_alloc[i] = BROTLI_ALLOC(
+          m, uint8_t, alloc_size[i] + BROTLI_HASHER_ALIGNMENT - 1);
+      if (BROTLI_IS_OOM(m) || BROTLI_IS_NULL(hasher->common.extra_alloc[i])) {
+        return;
+      }
+      hasher->common.extra[i] = (uint8_t*)hasher->common.extra_alloc[i] +
+          ((0u - (size_t)(uintptr_t)hasher->common.extra_alloc[i]) &
+           (BROTLI_HASHER_ALIGNMENT - 1));
     }
     if (params->base64_mode && params->max_base64_regions > 0) {
       hasher->common.base64_regions = BROTLI_ALLOC(

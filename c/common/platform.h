@@ -180,7 +180,10 @@ OR:
 
 #endif  /* ARMv8 */
 
-#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+/* BROTLI_BUILD_NO_SIMD leaves plain C only, the code that targets without a
+   kernel of their own get. */
+#if (defined(__ARM_NEON__) || defined(__ARM_NEON)) && \
+    !defined(BROTLI_BUILD_NO_SIMD)
 #define BROTLI_TARGET_NEON
 #endif
 
@@ -190,6 +193,32 @@ OR:
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define BROTLI_TARGET_X64
+#endif
+
+/* SSE2 belongs to the baseline of x86-64; GCC-like compilers only. */
+#if defined(BROTLI_TARGET_X64) && defined(__SSE2__) && \
+    !defined(BROTLI_BUILD_NO_SIMD)
+#define BROTLI_TARGET_SSE2
+#endif
+
+/* Variable shifts are slow on x86-64 without BMI2. Hot loops full of them have
+   a second instance, chosen at run time: the loop itself is BROTLI_INLINE, it
+   is called from a function that is BROTLI_TARGET_BMI2 and from a plain one.
+   Older GCC versions do not know "bmi2" in __builtin_cpu_supports. */
+#if defined(BROTLI_TARGET_X64) && !defined(__BMI2__) && \
+    !defined(BROTLI_BUILD_NO_SIMD) && !defined(_MSC_VER) && \
+    BROTLI_GNUC_HAS_ATTRIBUTE(target, 6, 0, 0) && \
+    BROTLI_GNUC_HAS_BUILTIN(__builtin_cpu_supports, 6, 0, 0)
+#define BROTLI_BMI2_DISPATCH 1
+#define BROTLI_TARGET_BMI2 __attribute__((target("bmi2")))
+#define BROTLI_HAS_BMI2() __builtin_cpu_supports("bmi2")
+/* The same for AVX2, where 32-byte vectors matter. */
+#define BROTLI_AVX2_DISPATCH 1
+#define BROTLI_TARGET_AVX2 __attribute__((target("avx2")))
+#define BROTLI_HAS_AVX2() __builtin_cpu_supports("avx2")
+#else
+#define BROTLI_BMI2_DISPATCH 0
+#define BROTLI_AVX2_DISPATCH 0
 #endif
 
 #if defined(__PPC64__)
@@ -279,6 +308,16 @@ OR:
 #define BROTLI_UNALIGNED_READ_FAST (!!1)
 #else
 #define BROTLI_UNALIGNED_READ_FAST (!!0)
+#endif
+
+/* On these targets compilers assemble unaligned words byte by byte, so hot
+   loops have to load less often there. Newer RISC-V cores do not need that;
+   compilers announce it, given the right -mtune. */
+#if defined(BROTLI_BUILD_SLOW_UNALIGNED) || defined(BROTLI_TARGET_MIPS64) || \
+    (defined(BROTLI_TARGET_RISCV64) && !defined(__riscv_misaligned_fast))
+#define BROTLI_UNALIGNED_SLOW 1
+#else
+#define BROTLI_UNALIGNED_SLOW 0
 #endif
 
 /* Portable unaligned memory access: read / write values via memcpy. */
@@ -566,6 +605,23 @@ static BROTLI_INLINE uint32_t BrotliBsr32Msvc(uint32_t x) {
 }
 #define BROTLI_BSR32 BrotliBsr32Msvc
 #endif /* __builtin_clz */
+
+/* Plain C counterpart of byte vectors: 8 bytes in a word. */
+#if BROTLI_64_BITS && BROTLI_LITTLE_ENDIAN && defined(BROTLI_TZCNT64) && \
+    BROTLI_GNUC_HAS_BUILTIN(__builtin_clz, 3, 4, 0)
+#define BROTLI_BYTES_IN_WORD 1
+#define BROTLI_SPLAT_BYTE(B) ((uint64_t)(B) * 0x0101010101010101u)
+/* Bit i of the result is set if byte i of |x| is 0. */
+static BROTLI_INLINE uint32_t BrotliZeroByteMask(uint64_t x) {
+  const uint64_t low7 = 0x7F7F7F7F7F7F7F7Fu;
+  /* Bit 7 of each byte tells if the byte is not 0; there are no carries. */
+  const uint64_t zero = ~(((x & low7) + low7) | x | low7) >> 7;
+  /* Multiplication gathers the lowest bits of bytes in the highest byte. */
+  return (uint32_t)((zero * 0x0102040810204080u) >> 56);
+}
+#else
+#define BROTLI_BYTES_IN_WORD 0
+#endif
 
 /* Default brotli_alloc_func */
 BROTLI_COMMON_API void* BrotliDefaultAllocFunc(void* opaque, size_t size);
