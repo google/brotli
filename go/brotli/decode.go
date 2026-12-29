@@ -1288,7 +1288,7 @@ func decompress(s *_State) int32 {
 				if distanceCode < 16 {
 					var index int32 = (s.distRbIdx + distanceShortCodeIndexOffset[distanceCode]) & 0x3
 					s.distance = s.rings[index] + distanceShortCodeValueOffset[distanceCode]
-					if s.distance < 0 {
+					if s.distance <= 0 {
 						return makeError(s, -12)
 					}
 				} else {
