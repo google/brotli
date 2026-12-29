@@ -1383,7 +1383,7 @@ let makeBrotliDecode = () => {
             if (distanceCode < 16) {
               const /** @type {number} */ index = (s.distRbIdx + DISTANCE_SHORT_CODE_INDEX_OFFSET[distanceCode]) & 0x3;
               s.distance = s.rings[index] + DISTANCE_SHORT_CODE_VALUE_OFFSET[distanceCode];
-              if (s.distance < 0) {
+              if (s.distance <= 0) {
                 return makeError(s, -12);
               }
             } else {

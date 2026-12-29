@@ -815,7 +815,7 @@ namespace Org.Brotli.Dec
 						// Convert the distance code to the actual distance by possibly looking up past distances
 						// from the ringBuffer.
 						state.distance = TranslateShortCodes(state.distanceCode, state.distRb, state.distRbIdx);
-						if (state.distance < 0)
+						if (state.distance <= 0)
 						{
 							throw new Org.Brotli.Dec.BrotliRuntimeException("Negative distance");
 						}
