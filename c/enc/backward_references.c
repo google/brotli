@@ -256,6 +256,10 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
 #undef HASHER
+#define HASHER() H54
+/* NOLINTNEXTLINE(build/include) */
+#include "backward_references_inc.h"
+#undef HASHER
 #define HASHER() H55
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
@@ -313,6 +317,7 @@ void BrotliCreateBackwardReferences(size_t num_bytes,
       CASE_(40)
       CASE_(41)
       CASE_(42)
+      CASE_(54)
       CASE_(55)
       CASE_(65)
 #undef CASE_
