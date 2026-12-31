@@ -2496,8 +2496,13 @@ BrotliDecoderResult BrotliDecoderDecompressStream(
           } else if (*available_in != 0) {
             /* Not enough data in buffer, but can take one more byte from
                input stream. */
+            if (s->buffer_length >= sizeof(s->buffer.u8)) {
+              /* A full buffer is enough for any read. */
+              result = BROTLI_FAILURE(
+                  BROTLI_DECODER_ERROR_UNREACHABLE);  /* COV_NF_LINE */
+              break;  /* COV_NF_LINE */
+            }
             result = BROTLI_DECODER_SUCCESS;
-            BROTLI_DCHECK(s->buffer_length < 8);
             s->buffer.u8[s->buffer_length] = **next_in;
             s->buffer_length++;
             BrotliBitReaderSetInput(br, &s->buffer.u8[0], s->buffer_length);
@@ -2512,6 +2517,12 @@ BrotliDecoderResult BrotliDecoderDecompressStream(
           /* Copy tail to internal buffer and return. */
           *next_in = br->next_in;
           *available_in = BrotliBitReaderGetAvailIn(br);
+          if (*available_in > sizeof(s->buffer.u8)) {
+            /* This much input is enough for any read. */
+            result = BROTLI_FAILURE(
+                BROTLI_DECODER_ERROR_UNREACHABLE);  /* COV_NF_LINE */
+            break;  /* COV_NF_LINE */
+          }
           while (*available_in) {
             s->buffer.u8[s->buffer_length] = **next_in;
             s->buffer_length++;

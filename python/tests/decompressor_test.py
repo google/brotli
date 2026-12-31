@@ -95,6 +95,20 @@ def test_already_finished():
     decompressor.process(b'a')
 
 
+def test_block_switch_with_one_block_type():
+  # A block has at most 2 ^ 24 commands. When there is only one block type, there
+  # is no next block, so one command more makes the stream invalid.
+  # Every command here takes 14 bits and has no output: it copies a word of the
+  # dictionary with a transform that omits all its letters.
+  header_and_three_commands = bytes.fromhex('02000000044008122a0142801020')
+  four_commands = bytes.fromhex('04080142801020')
+  decompressor = brotli.Decompressor()
+  with pytest.raises(brotli.error):
+    decompressor.process(
+        header_and_three_commands + four_commands * (1 << 22)
+    )
+
+
 def make_input(size):
   compressor = brotli.Compressor(quality=1)
   prologue = compressor.process(b'b')
