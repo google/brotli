@@ -1,6 +1,13 @@
-# DictionaryData is an optionally / dynamically loaded built-in dictionary.
+# Dictionary.getData() loads DictionaryData reflectively via
+# Dictionary.class.getPackage().getName() + ".DictionaryData". Gate both
+# rules on Dictionary.getData() so unused transitive consumers do not pin
+# the static dictionary class.
+-if class org.brotli.dec.Dictionary {
+  public static java.nio.ByteBuffer getData();
+}
 -keep class org.brotli.dec.DictionaryData
 
-# We get the fully-qualified name of DictionaryData from Dictionary, so avoid
-# renaming it.
+-if class org.brotli.dec.Dictionary {
+  public static java.nio.ByteBuffer getData();
+}
 -keepnames class org.brotli.dec.Dictionary
