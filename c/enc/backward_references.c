@@ -42,18 +42,19 @@ static BROTLI_INLINE BROTLI_BOOL IsBase64Char(uint8_t c) {
   return TO_BROTLI_BOOL(kIsBase64[c]);
 }
 
+static const uint64_t kBase64Trigger64 =
+    BROTLI_MAKE_UINT64_T(0x2C343665u, 0x7361623Bu);
+
 static BROTLI_INLINE BROTLI_BOOL MatchTrigger(const uint8_t* ringbuffer,
                                               size_t mask, size_t pos) {
-  const char* trigger = ";base64,";
+  uint64_t trigger = kBase64Trigger64;
   size_t i;
   for (i = 0; i < kBase64TriggerLen; ++i) {
-    if (ringbuffer[(pos + i) & mask] != trigger[i]) return BROTLI_FALSE;
+    if (ringbuffer[(pos + i) & mask] != (uint8_t)trigger) return BROTLI_FALSE;
+    trigger >>= 8;
   }
   return BROTLI_TRUE;
 }
-
-static const uint64_t kBase64Trigger64 =
-    BROTLI_MAKE_UINT64_T(0x2C343665u, 0x7361623Bu);
 
 static size_t FindNextBase64Trigger(const uint8_t* ringbuffer, size_t mask,
                                     size_t pos, size_t end) {
@@ -114,28 +115,188 @@ static BROTLI_INLINE BROTLI_BOOL CompareRingbuffer(
 extern "C" {
 #endif
 
-static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
-                                                size_t max_distance,
-                                                const int* dist_cache) {
-  if (distance <= max_distance) {
-    size_t distance_plus_3 = distance + 3;
-    size_t offset0 = distance_plus_3 - (size_t)dist_cache[0];
-    size_t offset1 = distance_plus_3 - (size_t)dist_cache[1];
-    if (distance == (size_t)dist_cache[0]) {
+static BROTLI_INLINE size_t ComputeDistanceCode(
+    size_t distance, size_t max_distance, const int* dist_cache) {
+  if (BROTLI_PREDICT_TRUE(distance <= max_distance)) {
+    const size_t dc0 = (size_t)dist_cache[0];
+    if (distance == dc0) {
       return 0;
-    } else if (distance == (size_t)dist_cache[1]) {
-      return 1;
-    } else if (offset0 < 7) {
-      return (0x9750468 >> (4 * offset0)) & 0xF;
-    } else if (offset1 < 7) {
-      return (0xFDB1ACE >> (4 * offset1)) & 0xF;
-    } else if (distance == (size_t)dist_cache[2]) {
-      return 2;
-    } else if (distance == (size_t)dist_cache[3]) {
-      return 3;
+    } else {
+      const size_t dc1 = (size_t)dist_cache[1];
+      const size_t distance_plus_3 = distance + 3;
+      const size_t offset0 = distance_plus_3 - dc0;
+      const size_t offset1 = distance_plus_3 - dc1;
+      size_t code = distance + BROTLI_NUM_DISTANCE_SHORT_CODES - 1;
+      if (distance == (size_t)dist_cache[3]) code = 3;
+      if (distance == (size_t)dist_cache[2]) code = 2;
+      if (offset1 < 7) {
+        code = (0xFDB1ACEu >> ((offset1 & 7u) * 4u)) & 0xFu;
+      }
+      if (offset0 < 7) {
+        code = (0x9750468u >> ((offset0 & 7u) * 4u)) & 0xFu;
+      }
+      if (distance == dc1) code = 1;
+      return code;
     }
   }
   return distance + BROTLI_NUM_DISTANCE_SHORT_CODES - 1;
+}
+
+static BROTLI_INLINE void GetLengthCodeFast(
+    size_t insertlen, size_t copylen, BROTLI_BOOL use_last_distance,
+    uint16_t* BROTLI_RESTRICT code) {
+  if (BROTLI_PREDICT_TRUE((insertlen < 6u) & ((copylen - 2u) < 8u))) {
+    *code = (uint16_t)((copylen - 2u) | (insertlen << 3u) |
+                       (use_last_distance ? 0u : 128u));
+  } else {
+    GetLengthCode(insertlen, copylen, use_last_distance, code);
+  }
+}
+
+static BROTLI_INLINE void InitCommandDefaultDist(
+    Command* BROTLI_RESTRICT self,
+    const BrotliDistanceParams* BROTLI_RESTRICT dist,
+    size_t insertlen, size_t copylen, int copylen_code_delta,
+    size_t distance_code) {
+  const uint32_t delta = (uint8_t)((int8_t)copylen_code_delta);
+  const size_t copylen_code = (size_t)((int)copylen + copylen_code_delta);
+  self->insert_len_ = (uint32_t)insertlen;
+  self->copy_len_ = (uint32_t)(copylen | (delta << 25));
+  if (distance_code == 0) {
+    self->dist_prefix_ = 0;
+    self->dist_extra_ = 0;
+    GetLengthCodeFast(insertlen, copylen_code, BROTLI_TRUE, &self->cmd_prefix_);
+  } else if (BROTLI_PREDICT_TRUE(
+                 (dist->num_direct_distance_codes |
+                  dist->distance_postfix_bits) == 0)) {
+    if (distance_code < BROTLI_NUM_DISTANCE_SHORT_CODES) {
+      self->dist_prefix_ = (uint16_t)distance_code;
+      self->dist_extra_ = 0;
+    } else {
+      const size_t d =
+          distance_code - (BROTLI_NUM_DISTANCE_SHORT_CODES - 4);
+      const uint32_t nbits = Log2FloorNonZero(d) - 1u;
+      const uint32_t prefix = (uint32_t)((d >> nbits) & 1u);
+      const size_t offset = (size_t)(2u + prefix) << nbits;
+      self->dist_prefix_ =
+          (uint16_t)((nbits << 10) | (14u + (nbits << 1) + prefix));
+      self->dist_extra_ = (uint32_t)(d - offset);
+    }
+    GetLengthCodeFast(
+        insertlen, copylen_code, BROTLI_FALSE, &self->cmd_prefix_);
+  } else {
+    PrefixEncodeCopyDistance(
+        distance_code, dist->num_direct_distance_codes,
+        dist->distance_postfix_bits, &self->dist_prefix_, &self->dist_extra_);
+    GetLengthCodeFast(
+        insertlen, copylen_code,
+        TO_BROTLI_BOOL((self->dist_prefix_ & 0x3FF) == 0), &self->cmd_prefix_);
+  }
+}
+
+#if defined(BROTLI_MAX_SIMD_QUALITY)
+static BROTLI_INLINE void PrepareDistanceCacheScalarNonH6(
+    int* BROTLI_RESTRICT distance_cache, const int num_distances) {
+  if (num_distances > 4) {
+    const int d0 = distance_cache[0];
+    int k;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+    for (k = 1; k <= 3; ++k) {
+      distance_cache[2 * k + 2] = d0 - k;
+      distance_cache[2 * k + 3] = d0 + k;
+    }
+    if (num_distances > 10) {
+      const int d1 = distance_cache[1];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+      for (k = 1; k <= 3; ++k) {
+        distance_cache[2 * k + 8] = d1 - k;
+        distance_cache[2 * k + 9] = d1 + k;
+      }
+    }
+  }
+}
+#endif
+
+static BROTLI_INLINE size_t ComputeDistanceCodeNonZeroLocal(
+    size_t distance, size_t dc0, size_t dc1, size_t dc2, size_t dc3) {
+  const size_t distance_plus_3 = distance + 3;
+  const size_t offset0 = distance_plus_3 - dc0;
+  const size_t offset1 = distance_plus_3 - dc1;
+  size_t code = distance + BROTLI_NUM_DISTANCE_SHORT_CODES - 1;
+  if (distance == dc3) code = 3;
+  if (distance == dc2) code = 2;
+  if (offset1 < 7) {
+    code = (0xFDB1ACEu >> ((offset1 & 7u) * 4u)) & 0xFu;
+  }
+  if (offset0 < 7) {
+    code = (0x9750468u >> ((offset0 & 7u) * 4u)) & 0xFu;
+  }
+  if (distance == dc1) code = 1;
+  return code;
+}
+
+static BROTLI_INLINE void GetLengthCodeFastNonH6(
+    size_t insertlen, size_t copylen, BROTLI_BOOL use_last_distance,
+    uint16_t* BROTLI_RESTRICT code) {
+  const size_t copy_m2 = copylen - 2u;
+  if (BROTLI_PREDICT_TRUE(copy_m2 < 8u)) {
+    if (insertlen < 6u) {
+      *code = (uint16_t)(copy_m2 | (insertlen << 3u) |
+                         (use_last_distance ? 0u : 128u));
+      return;
+    }
+    if (BROTLI_PREDICT_TRUE(insertlen < 130u)) {
+      const size_t x = insertlen - 2u;
+      const uint32_t nb = Log2FloorNonZero(x) - 1u;
+      const uint32_t inscode = (nb << 1u) + (uint32_t)(x >> nb) + 2u;
+      const uint32_t bits64 = (uint32_t)copy_m2 | ((inscode & 0x7u) << 3u);
+      if (use_last_distance && inscode < 8u) {
+        *code = (uint16_t)bits64;
+      } else {
+        const uint32_t idx2 = 6u * (inscode >> 3u);
+        *code = (uint16_t)(
+            ((idx2 << 5u) + 0x40u + ((0x520D40u >> idx2) & 0xC0u)) | bits64);
+      }
+      return;
+    }
+  }
+  GetLengthCode(insertlen, copylen, use_last_distance, code);
+}
+
+static BROTLI_INLINE void InitCommandZeroDistNonH6(
+    Command* BROTLI_RESTRICT self, size_t insertlen, uint32_t copy_len_field,
+    size_t copylen_code) {
+  self->insert_len_ = (uint32_t)insertlen;
+  self->copy_len_ = copy_len_field;
+  self->dist_prefix_ = 0;
+  self->dist_extra_ = 0;
+  GetLengthCodeFastNonH6(
+      insertlen, copylen_code, BROTLI_TRUE, &self->cmd_prefix_);
+}
+
+static BROTLI_INLINE void InitCommandNonZeroDistNonH6(
+    Command* BROTLI_RESTRICT self, size_t insertlen, uint32_t copy_len_field,
+    size_t copylen_code, size_t distance_code) {
+  self->insert_len_ = (uint32_t)insertlen;
+  self->copy_len_ = copy_len_field;
+  if (distance_code < BROTLI_NUM_DISTANCE_SHORT_CODES) {
+    self->dist_prefix_ = (uint16_t)distance_code;
+    self->dist_extra_ = 0;
+  } else {
+    const size_t d = distance_code - (BROTLI_NUM_DISTANCE_SHORT_CODES - 4);
+    const uint32_t nbits = Log2FloorNonZero(d) - 1u;
+    const uint32_t prefix = (uint32_t)((d >> nbits) & 1u);
+    const size_t offset = (size_t)(2u + prefix) << nbits;
+    self->dist_prefix_ =
+        (uint16_t)((nbits << 10) | (14u + (nbits << 1) + prefix));
+    self->dist_extra_ = (uint32_t)(d - offset);
+  }
+  GetLengthCodeFastNonH6(
+      insertlen, copylen_code, BROTLI_FALSE, &self->cmd_prefix_);
 }
 
 #define EXPAND_CAT(a, b) CAT(a, b)
@@ -146,20 +307,46 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 #define PREFIX() N
 #define ENABLE_COMPOUND_DICTIONARY 0
 
+#define BROTLI_FAST_DRIVER_NON_H6 1
+#define BROTLI_DRIVER_EXTENSIVE 0
+
 #define HASHER() H2
+#define BROTLI_DRIVER_DCACHE4 1
+#define BROTLI_DRIVER_HAS_DICT 1
+#define BROTLI_DRIVER_MIN_BETTER 0
+#define BROTLI_COMPOUND_FALLBACK_DICT 1
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef BROTLI_COMPOUND_FALLBACK_DICT
+#undef BROTLI_DRIVER_MIN_BETTER
+#undef BROTLI_DRIVER_HAS_DICT
+#undef BROTLI_DRIVER_DCACHE4
 #undef HASHER
 
 #define HASHER() H3
+#define BROTLI_DRIVER_DCACHE4 0
+#define BROTLI_DRIVER_HAS_DICT 0
+#define BROTLI_DRIVER_MIN_BETTER 1
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef BROTLI_DRIVER_MIN_BETTER
+#undef BROTLI_DRIVER_HAS_DICT
+#undef BROTLI_DRIVER_DCACHE4
 #undef HASHER
 
 #define HASHER() H4
+#define BROTLI_DRIVER_DCACHE4 1
+#define BROTLI_DRIVER_HAS_DICT 1
+#define BROTLI_DRIVER_MIN_BETTER 0
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
+#undef BROTLI_DRIVER_MIN_BETTER
+#undef BROTLI_DRIVER_HAS_DICT
+#undef BROTLI_DRIVER_DCACHE4
 #undef HASHER
+
+#undef BROTLI_DRIVER_EXTENSIVE
+#undef BROTLI_FAST_DRIVER_NON_H6
 
 #define HASHER() H5
 /* NOLINTNEXTLINE(build/include) */
@@ -186,10 +373,20 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 #include "backward_references_inc.h"
 #undef HASHER
 
+#define BROTLI_FAST_DRIVER_NON_H6 1
+#define BROTLI_DRIVER_EXTENSIVE 0
+#define BROTLI_DRIVER_DCACHE4 1
+#define BROTLI_DRIVER_HAS_DICT 0
+#define BROTLI_DRIVER_MIN_BETTER 2
 #define HASHER() H54
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
 #undef HASHER
+#undef BROTLI_DRIVER_MIN_BETTER
+#undef BROTLI_DRIVER_HAS_DICT
+#undef BROTLI_DRIVER_DCACHE4
+#undef BROTLI_DRIVER_EXTENSIVE
+#undef BROTLI_FAST_DRIVER_NON_H6
 
 #define HASHER() H35
 /* NOLINTNEXTLINE(build/include) */
@@ -207,20 +404,44 @@ static BROTLI_INLINE size_t ComputeDistanceCode(size_t distance,
 #undef HASHER
 
 #if defined(BROTLI_MAX_SIMD_QUALITY)
+#define BROTLI_FAST_DRIVER_NON_H6 1
+#define BROTLI_DRIVER_EXTENSIVE 1
+#define BROTLI_DRIVER_DCACHE4 0
+#define BROTLI_DRIVER_HAS_DICT 1
+#define BROTLI_DRIVER_MIN_BETTER 0
+
 #define HASHER() H58
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
 #undef HASHER
+
+#undef BROTLI_DRIVER_MIN_BETTER
+#undef BROTLI_DRIVER_HAS_DICT
+#undef BROTLI_DRIVER_DCACHE4
+#undef BROTLI_DRIVER_EXTENSIVE
+#undef BROTLI_FAST_DRIVER_NON_H6
 
 #define HASHER() H59
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_opt_inc.h"
 #undef HASHER
 
+#define BROTLI_FAST_DRIVER_NON_H6 1
+#define BROTLI_DRIVER_EXTENSIVE 1
+#define BROTLI_DRIVER_DCACHE4 0
+#define BROTLI_DRIVER_HAS_DICT 1
+#define BROTLI_DRIVER_MIN_BETTER 0
+
 #define HASHER() H68
 /* NOLINTNEXTLINE(build/include) */
 #include "backward_references_inc.h"
 #undef HASHER
+
+#undef BROTLI_DRIVER_MIN_BETTER
+#undef BROTLI_DRIVER_HAS_DICT
+#undef BROTLI_DRIVER_DCACHE4
+#undef BROTLI_DRIVER_EXTENSIVE
+#undef BROTLI_FAST_DRIVER_NON_H6
 #endif
 
 #undef ENABLE_COMPOUND_DICTIONARY
