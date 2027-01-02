@@ -22,6 +22,65 @@ double FN(BrotliPopulationCost)(const HistogramType* histogram) {
   if (histogram->total_count_ == 0) {
     return kOneSymbolHistogramCost;
   }
+#if defined(BROTLI_BIT_COST_AVX2) && BROTLI_BIT_COST_AVX2
+  {
+    const __m256i bc_vz = _mm256_setzero_si256();
+    i = 0u;
+    if (8u <= data_size) {
+      __m256i bc_vp = _mm256_loadu_si256(
+          (const __m256i*)(const void*)&histogram->data_[0]);
+      uint32_t bc_mp = (~(uint32_t)_mm256_movemask_ps(
+          _mm256_castsi256_ps(
+              _mm256_cmpeq_epi32(bc_vp, bc_vz)))) & 0xFFu;
+      if ((size_t)__builtin_popcount(bc_mp) > 4u) {
+        count = 5;
+      } else {
+        while (bc_mp != 0u) {
+          s[count] = (size_t)__builtin_ctz(bc_mp);
+          ++count;
+          bc_mp &= bc_mp - 1u;
+        }
+      }
+      i = 8u;
+    }
+    if (count <= 4) {
+      for (; i + 16u <= data_size; i += 16u) {
+        __m256i bc_v0 = _mm256_loadu_si256(
+            (const __m256i*)(const void*)&histogram->data_[i]);
+        __m256i bc_v1 = _mm256_loadu_si256(
+            (const __m256i*)(const void*)&histogram->data_[i + 8u]);
+        __m256i bc_vor = _mm256_or_si256(bc_v0, bc_v1);
+        if (!_mm256_testz_si256(bc_vor, bc_vor)) {
+          uint32_t bc_m0 = (~(uint32_t)_mm256_movemask_ps(
+              _mm256_castsi256_ps(
+                  _mm256_cmpeq_epi32(bc_v0, bc_vz)))) & 0xFFu;
+          uint32_t bc_m1 = (~(uint32_t)_mm256_movemask_ps(
+              _mm256_castsi256_ps(
+                  _mm256_cmpeq_epi32(bc_v1, bc_vz)))) & 0xFFu;
+          uint32_t bc_nz = bc_m0 | (bc_m1 << 8);
+          if ((size_t)count + (size_t)__builtin_popcount(bc_nz) > 4u) {
+            count = 5;
+            break;
+          }
+          while (bc_nz != 0u) {
+            s[count] = i + (size_t)__builtin_ctz(bc_nz);
+            ++count;
+            bc_nz &= bc_nz - 1u;
+          }
+        }
+      }
+    }
+  }
+  if (count <= 4) {
+    for (; i < data_size; ++i) {
+      if (histogram->data_[i] > 0u) {
+        s[count] = i;
+        ++count;
+        if (count > 4) break;
+      }
+    }
+  }
+#else
   for (i = 0; i < data_size; ++i) {
     if (histogram->data_[i] > 0) {
       s[count] = i;
@@ -29,6 +88,7 @@ double FN(BrotliPopulationCost)(const HistogramType* histogram) {
       if (count > 4) break;
     }
   }
+#endif
   if (count == 1) {
     return kOneSymbolHistogramCost;
   }
@@ -94,8 +154,43 @@ double FN(BrotliPopulationCost)(const HistogramType* histogram) {
            and 17 code length codes to the code length code histogram. */
         uint32_t reps = 1;
         size_t k;
-        for (k = i + 1; k < data_size && histogram->data_[k] == 0; ++k) {
-          ++reps;
+        k = i + 1u;
+        if (k < data_size && histogram->data_[k] == 0u) {
+          ++k;
+          if (k < data_size && histogram->data_[k] == 0u) {
+            ++k;
+#if defined(BROTLI_BIT_COST_AVX2) && BROTLI_BIT_COST_AVX2
+            {
+              const __m256i bc_vz = _mm256_setzero_si256();
+              while (k + 16u <= data_size) {
+                __m256i bc_v0 = _mm256_loadu_si256(
+                    (const __m256i*)(const void*)&histogram->data_[k]);
+                __m256i bc_v1 = _mm256_loadu_si256(
+                    (const __m256i*)(const void*)&histogram->data_[k + 8u]);
+                __m256i bc_vor = _mm256_or_si256(bc_v0, bc_v1);
+                if (!_mm256_testz_si256(bc_vor, bc_vor)) {
+                  uint32_t bc_m0 = (~(uint32_t)_mm256_movemask_ps(
+                      _mm256_castsi256_ps(
+                          _mm256_cmpeq_epi32(bc_v0, bc_vz)))) & 0xFFu;
+                  if (bc_m0 != 0u) {
+                    k += (size_t)__builtin_ctz(bc_m0);
+                  } else {
+                    uint32_t bc_m1 = (~(uint32_t)_mm256_movemask_ps(
+                        _mm256_castsi256_ps(
+                            _mm256_cmpeq_epi32(bc_v1, bc_vz)))) & 0xFFu;
+                    k += 8u + (size_t)__builtin_ctz(bc_m1);
+                  }
+                  break;
+                }
+                k += 16u;
+              }
+            }
+#endif
+            while (k < data_size && histogram->data_[k] == 0u) {
+              ++k;
+            }
+          }
+          reps += (uint32_t)(k - (i + 1u));
         }
         i += reps;
         if (i == data_size) {

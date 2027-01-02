@@ -11,6 +11,15 @@
 #include "common/platform.h"
 #include "fast_log.h"
 
+#if defined(__AVX2__) && defined(__x86_64__) && \
+    (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(BROTLI_BUILD_PORTABLE)
+#include <immintrin.h>
+#define BROTLI_BIT_COST_AVX2 1
+#else
+#define BROTLI_BIT_COST_AVX2 0
+#endif
+
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
 #endif
