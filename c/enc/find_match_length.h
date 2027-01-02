@@ -11,12 +11,71 @@
 
 #include "common/platform.h"
 
+#if defined(__AVX2__) && defined(__x86_64__) && \
+    (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(BROTLI_BUILD_PORTABLE) && \
+    defined(BROTLI_TZCNT64) && BROTLI_64_BITS && BROTLI_LITTLE_ENDIAN
+#include <immintrin.h>
+#define BROTLI_FIND_MATCH_AVX2 1
+#else
+#define BROTLI_FIND_MATCH_AVX2 0
+#endif
+
 #if defined(__cplusplus) || defined(c_plusplus)
 extern "C" {
 #endif
 
 /* Separate implementation for little-endian 64-bit targets, for speed. */
 #if defined(BROTLI_TZCNT64) && BROTLI_64_BITS && BROTLI_LITTLE_ENDIAN
+#if BROTLI_FIND_MATCH_AVX2
+static BROTLI_INLINE size_t FindMatchLengthWithLimit(const uint8_t* s1,
+                                                     const uint8_t* s2,
+                                                     size_t limit) {
+  size_t matched = 0u;
+  if (BROTLI_PREDICT_TRUE(limit >= 8u)) {
+    uint64_t x = BROTLI_UNALIGNED_LOAD64LE(s2) ^
+                 BROTLI_UNALIGNED_LOAD64LE(s1);
+    if (BROTLI_PREDICT_TRUE(x != 0)) {
+      return (size_t)BROTLI_TZCNT64(x) >> 3;
+    }
+    matched = 8u;
+    while (limit - matched >= 32u) {
+      __m256i v1 = _mm256_loadu_si256(
+          (const __m256i*)(const void*)(s1 + matched));
+      __m256i v2 = _mm256_loadu_si256(
+          (const __m256i*)(const void*)(s2 + matched));
+      uint32_t eq = (uint32_t)_mm256_movemask_epi8(
+          _mm256_cmpeq_epi8(v1, v2));
+      uint32_t neq = ~eq;
+      if (neq != 0u) {
+        return matched + (size_t)__builtin_ctz(neq);
+      }
+      matched += 32u;
+    }
+    while (limit - matched >= 8u) {
+      x = BROTLI_UNALIGNED_LOAD64LE(s2 + matched) ^
+          BROTLI_UNALIGNED_LOAD64LE(s1 + matched);
+      if (x != 0) {
+        return matched + ((size_t)BROTLI_TZCNT64(x) >> 3);
+      }
+      matched += 8u;
+    }
+    if (matched < limit) {
+      size_t tail_off = limit - 8u;
+      x = BROTLI_UNALIGNED_LOAD64LE(s2 + tail_off) ^
+          BROTLI_UNALIGNED_LOAD64LE(s1 + tail_off);
+      if (x != 0) {
+        return tail_off + ((size_t)BROTLI_TZCNT64(x) >> 3);
+      }
+    }
+    return limit;
+  }
+  while (matched < limit && s1[matched] == s2[matched]) {
+    ++matched;
+  }
+  return matched;
+}
+#else
 static BROTLI_INLINE size_t FindMatchLengthWithLimit(const uint8_t* s1,
                                                      const uint8_t* s2,
                                                      size_t limit) {
@@ -38,6 +97,7 @@ static BROTLI_INLINE size_t FindMatchLengthWithLimit(const uint8_t* s1,
   }
   return (size_t)(s1 - s1_orig);
 }
+#endif
 #else
 static BROTLI_INLINE size_t FindMatchLengthWithLimit(const uint8_t* s1,
                                                      const uint8_t* s2,
