@@ -24,7 +24,7 @@ extern "C" {
  */
 JNIEXPORT jobject JNICALL
 Java_org_brotli_wrapper_dec_DecoderJNI_nativeCreate(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx);
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx);
 
 /**
  * Push data to decoder.
@@ -42,7 +42,7 @@ Java_org_brotli_wrapper_dec_DecoderJNI_nativeCreate(
  */
 JNIEXPORT void JNICALL
 Java_org_brotli_wrapper_dec_DecoderJNI_nativePush(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx, jint input_length);
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx, jint input_length);
 
 /**
  * Pull decompressed data from decoder.
@@ -53,7 +53,7 @@ Java_org_brotli_wrapper_dec_DecoderJNI_nativePush(
  */
 JNIEXPORT jobject JNICALL
 Java_org_brotli_wrapper_dec_DecoderJNI_nativePull(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx);
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx);
 
 /**
  * Releases all used resources.
@@ -62,11 +62,11 @@ Java_org_brotli_wrapper_dec_DecoderJNI_nativePull(
  */
 JNIEXPORT void JNICALL
 Java_org_brotli_wrapper_dec_DecoderJNI_nativeDestroy(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx);
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx);
 
 JNIEXPORT jboolean JNICALL
 Java_org_brotli_wrapper_dec_DecoderJNI_nativeAttachDictionary(
-    JNIEnv* env, jobject /*jobj*/, jlongArray ctx, jobject dictionary);
+    JNIEnv* env, jclass /*jcls*/, jlongArray ctx, jobject dictionary);
 
 #ifdef __cplusplus
 }

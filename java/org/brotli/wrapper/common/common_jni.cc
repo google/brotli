@@ -20,7 +20,7 @@ extern "C" {
  */
 JNIEXPORT jint JNICALL
 Java_org_brotli_wrapper_common_CommonJNI_nativeSetDictionaryData(
-    JNIEnv* env, jobject /*jobj*/, jobject buffer) {
+    JNIEnv* env, jclass /*jcls*/, jobject buffer) {
   jobject buffer_ref = env->NewGlobalRef(buffer);
   if (!buffer_ref) {
     return false;

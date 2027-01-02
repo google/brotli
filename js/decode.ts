@@ -1731,10 +1731,11 @@ function unpackLookupTable(lookup: Int32Array, utfMap: string, utfRle: string): 
     lookup[1152 + i] = i & 1;
     lookup[1216 + i] = 2 + (i & 1);
   }
+  const utfRleRunes: Int32Array = toUtf8Runes(utfRle);
   let offset = 1280;
   for (let k = 0; k < 19; ++k) {
     const value: number = k & 3;
-    const rep: number = utfRle.charCodeAt(k) - 32;
+    const rep: number = utfRleRunes[k] - 32;
     for (let i = 0; i < rep; ++i) {
       lookup[offset++] = value;
     }

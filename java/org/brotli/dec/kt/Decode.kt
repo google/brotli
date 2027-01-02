@@ -1742,10 +1742,11 @@ private fun unpackLookupTable(lookup: IntArray, utfMap: String, utfRle: String):
     lookup[1152 + i] = i and 1;
     lookup[1216 + i] = 2 + (i and 1);
   }
+  val utfRleRunes: IntArray = toUtf8Runes(utfRle);
   var offset: Int = 1280;
   for (k: Int in 0 until 19) {
     val value: Int = k and 3;
-    val rep: Int = utfRle[k].code.toInt() - 32;
+    val rep: Int = utfRleRunes[k] - 32;
     for (i: Int in 0 until rep) {
       lookup[offset++] = value;
     }

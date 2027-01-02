@@ -172,3 +172,25 @@ func TestEncodeDecodeWithDictionary(t *testing.T) {
 			decoded, want)
 	}
 }
+
+func TestDecodeUTF8Context(t *testing.T) {
+	// 3-byte UTF-8 characters (lead byte >= 0xE0) exercise the UTF-8 literal
+	// context lookup table entries for second-last bytes in 0xE0..0xFF.
+	var buf bytes.Buffer
+	for r := rune(0x3041); r <= 0x3093; r++ {
+		buf.WriteRune(r)
+	}
+	input := buf.Bytes()
+
+	encoded, err := cbrotli.Encode(input, cbrotli.WriterOptions{Quality: 11})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	decoded, err := brotli.Decode(encoded)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !bytes.Equal(decoded, input) {
+		t.Errorf("Decode content:\n%q\nwant:\n%q", decoded, input)
+	}
+}

@@ -9,6 +9,7 @@ package org.brotli.dec;
 import static org.brotli.dec.TestUtils.newBrotliInputStream;
 import static org.brotli.dec.TestUtils.readUniBytes;
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -146,5 +147,15 @@ public class DecodeTest {
     new Context();
     new Decode();
     new Huffman();
+  }
+
+  @Test
+  public void testUtf8ContextLookupTable() {
+    // Verify the UTF_RLE boundary across U+0081 (0x7F..0xDF -> 0) and 0xE0..0xFF -> 2.
+    assertEquals(1, Context.LOOKUP[1280 + 0x7E]);
+    assertEquals(0, Context.LOOKUP[1280 + 0x7F]);
+    assertEquals(0, Context.LOOKUP[1280 + 0xDF]);
+    assertEquals(2, Context.LOOKUP[1280 + 0xE0]);
+    assertEquals(2, Context.LOOKUP[1280 + 0xFF]);
   }
 }
